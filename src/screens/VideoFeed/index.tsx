@@ -550,15 +550,21 @@ function Feed() {
     }
   }, [isFocused, videos.length, players, updateVideoState])
 
-  // Sync mute state across all 3 pooled players
+  // Authoritative sync for pooled player playback and mute states
   useEffect(() => {
     if (!players) return
-    for (const p of players) {
+    const activeSlot = currentIndex % 3
+    players.forEach((p, slot) => {
       try {
-        p.muted = muted
+        if (!isFocused || slot !== activeSlot) {
+          p.muted = true
+          p.pause()
+        } else {
+          p.muted = muted
+        }
       } catch {}
-    }
-  }, [muted, players])
+    })
+  }, [currentIndex, isFocused, muted, players])
 
   const updateVideoStateInitially = useNonReactiveCallback(() => {
     updateVideoState(currentIndex)
@@ -573,7 +579,13 @@ function Feed() {
       return () => {
         if (players) {
           // manually release players when offscreen
-          players.forEach(p => p.release())
+          players.forEach(p => {
+            try {
+              p.muted = true
+              p.pause()
+            } catch {}
+            p.release()
+          })
           setPlayers(null)
         }
       }

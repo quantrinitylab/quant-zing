@@ -23,8 +23,10 @@ import {Text} from '#/components/Typography'
 
 export function TimelinesModal({
   control,
+  onSelectTopicTab,
 }: {
   control: Dialog.DialogControlProps
+  onSelectTopicTab?: (topicId: string) => void
 }) {
   const insets = useSafeAreaInsets()
   const {pinnedTopicIds, isPinned, pinTopic, unpinTopic, reorderPinnedTopics} =
@@ -192,8 +194,20 @@ export function TimelinesModal({
                 const IconComponent = topic.icon
                 return (
                   <View key={topic.id} style={styles.pinnedChip}>
-                    <IconComponent width={14} height={14} style={{color: '#1D9BF0'}} />
-                    <Text style={styles.pinnedChipLabel}>{topic.label}</Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${topic.label} tab`}
+                      accessibilityHint=""
+                      onPress={() => {
+                        if (!isEditingPinned && onSelectTopicTab) {
+                          onSelectTopicTab(topic.id)
+                          control.close()
+                        }
+                      }}
+                      style={[a.flex_row, a.align_center, {gap: 8}]}>
+                      <IconComponent width={14} height={14} style={{color: '#1D9BF0'}} />
+                      <Text style={styles.pinnedChipLabel}>{topic.label}</Text>
+                    </Pressable>
 
                     {isEditingPinned ? (
                       <View style={styles.chipActions}>

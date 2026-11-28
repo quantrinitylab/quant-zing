@@ -11,16 +11,15 @@ export function useMinimalShellFooterTransform() {
 
   const footerTransform = useAnimatedStyle(() => {
     const footerModeValue = footerMode.get()
+    // Fall back to a sane height before onLayout has run so the bar always
+    // has enough travel to leave the viewport completely.
+    const travel = Math.max(footerHeight.get(), 64)
     return {
       pointerEvents: footerModeValue === 0 ? 'auto' : 'none',
       opacity: Math.max(0, 1 - footerModeValue * 1.15),
       transform: [
         {
-          translateY: interpolate(
-            footerModeValue,
-            [0, 1],
-            [0, footerHeight.get()],
-          ),
+          translateY: interpolate(footerModeValue, [0, 1], [0, travel]),
         },
       ],
     }

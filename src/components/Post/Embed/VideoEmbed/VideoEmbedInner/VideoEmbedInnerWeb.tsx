@@ -88,6 +88,13 @@ export function VideoEmbedInnerWeb({
     }
   }, [lastKnownTime])
 
+  useEffect(() => {
+    if (!active && videoRef.current) {
+      videoRef.current.pause()
+      videoRef.current.muted = true
+    }
+  }, [active])
+
   return (
     <View
       style={[a.flex_1, a.rounded_md, a.overflow_hidden]}

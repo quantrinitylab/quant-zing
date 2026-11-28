@@ -196,6 +196,7 @@ export function BottomBar({navigation}: BottomTabBarProps) {
           web({
             backdropFilter: 'blur(18px)',
             WebkitBackdropFilter: 'blur(18px)',
+            transition: 'transform 220ms ease, opacity 180ms ease',
           }),
           {paddingBottom: clamp(safeAreaInsets.bottom, 15, 60)},
           footerMinimalShellTransform,

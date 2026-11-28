@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef} from 'react'
-import {ActivityIndicator, StyleSheet} from 'react-native'
+import {ActivityIndicator, StyleSheet, View} from 'react-native'
 import {
   Reanimated3DefaultSpringConfig,
   withSpring,
@@ -34,6 +34,7 @@ import {usePreferencesQuery} from '#/state/queries/preferences'
 import {type UsePreferencesQueryResponse} from '#/state/queries/preferences/types'
 import {useSession} from '#/state/session'
 import {useLoggedOutViewControls} from '#/state/shell/logged-out'
+import {useMinimalShellMode} from '#/state/shell/minimal-mode'
 import {useSelectedFeed, useSetSelectedFeed} from '#/state/shell/selected-feed'
 import {FeedPage} from '#/view/com/feeds/FeedPage'
 import {HomeHeader} from '#/view/com/home/HomeHeader'
@@ -275,15 +276,16 @@ function HomeScreenReady({
 
   const {hasSession} = useSession()
   const headerMode = useHomeHeaderMode()
+  const {footerMode} = useMinimalShellMode()
   const showHeader = useCallback(() => {
     'worklet'
-    headerMode.set(
-      withSpring(0, {
-        ...Reanimated3DefaultSpringConfig,
-        overshootClamping: true,
-      }),
-    )
-  }, [headerMode])
+    const next = withSpring(0, {
+      ...Reanimated3DefaultSpringConfig,
+      overshootClamping: true,
+    })
+    headerMode.set(next)
+    footerMode.set(next)
+  }, [headerMode, footerMode])
 
   useFocusEffect(
     useCallback(() => {
@@ -431,7 +433,6 @@ function HomeScreenReady({
 
   return hasSession ? (
     <Pager
-      key={allFeeds.join(',')}
       ref={pagerRef}
       testID="homeScreen"
       initialPage={selectedIndex}
@@ -476,18 +477,46 @@ function HomeScreenReady({
     </Pager>
   ) : (
     <Pager
+      ref={pagerRef}
       testID="homeScreen"
+      initialPage={selectedIndex}
       onPageSelected={onPageSelected}
       onPageScrollStateChanged={onPageScrollStateChanged}
       renderTabBar={renderTabBar}>
-      <FeedPage
-        testID="customFeedPage"
-        isPageFocused
-        isPageAdjacent={false}
-        feed={`feedgen|${PROD_DEFAULT_FEED('whats-hot')}`}
-        renderEmptyState={renderCustomFeedEmptyState}
-        feedInfo={mergedFeedInfos[0] || pinnedFeedInfos[0]}
-      />
+      {mergedFeedInfos.length ? (
+        mergedFeedInfos.map((feedInfo, index) => {
+          const feed = feedInfo.feedDescriptor
+          if (feed === 'following') {
+            return (
+              <View key={feed} style={styles.emptyContainer}>
+                <FollowingEmptyState />
+              </View>
+            )
+          }
+          const savedFeedConfig = feedInfo.savedFeed
+          return (
+            <FeedPage
+              key={feed}
+              testID="customFeedPage"
+              isPageFocused={maybeSelectedFeed === feed}
+              isPageAdjacent={Math.abs(selectedIndex - index) === 1}
+              feed={feed}
+              renderEmptyState={renderCustomFeedEmptyState}
+              savedFeedConfig={savedFeedConfig}
+              feedInfo={feedInfo}
+            />
+          )
+        })
+      ) : (
+        <FeedPage
+          testID="customFeedPage"
+          isPageFocused
+          isPageAdjacent={false}
+          feed={`feedgen|${PROD_DEFAULT_FEED('whats-hot')}`}
+          renderEmptyState={renderCustomFeedEmptyState}
+          feedInfo={mergedFeedInfos[0] || pinnedFeedInfos[0]}
+        />
+      )}
     </Pager>
   )
 }
@@ -498,5 +527,8 @@ const styles = StyleSheet.create({
     alignContent: 'center',
     justifyContent: 'center',
     paddingBottom: 100,
+  },
+  emptyContainer: {
+    flex: 1,
   },
 })

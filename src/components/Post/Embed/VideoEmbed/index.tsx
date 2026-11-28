@@ -4,7 +4,7 @@ import {ImageBackground} from 'expo-image'
 import {msg} from '@lingui/core/macro'
 import {useLingui} from '@lingui/react'
 import {Trans} from '@lingui/react/macro'
-import {useNavigation} from '@react-navigation/native'
+import {useIsFocused, useNavigation} from '@react-navigation/native'
 
 import {getCurrentState, useOnAppStateChange} from '#/lib/appState'
 import {VIDEO_FEED_URI} from '#/lib/constants'
@@ -79,6 +79,7 @@ function InnerWrapper({embed, post}: Props) {
   const {_} = useLingui()
   const ax = useAnalytics()
   const navigation = useNavigation<NavigationProp>()
+  const isFocused = useIsFocused()
   const ref = useRef<{togglePlayback: () => void}>(null)
 
   const [status, setStatus] = useState<'playing' | 'paused' | 'pending'>(
@@ -87,6 +88,17 @@ function InnerWrapper({embed, post}: Props) {
   const [isLoading, setIsLoading] = useState(false)
   const [isActive, setIsActive] = useState(false)
   const showSpinner = useThrottledValue(isActive && isLoading, 100)
+
+  useEffect(() => {
+    if (!isFocused) {
+      if (status === 'playing') {
+        ref.current?.togglePlayback()
+      }
+      if (isActive) {
+        setIsActive(false)
+      }
+    }
+  }, [isFocused, isActive, status])
 
   /*
    * Created lazily on first activation so videos that are never scrolled into
@@ -135,6 +147,10 @@ function InnerWrapper({embed, post}: Props) {
     (evt?: {stopPropagation?: () => void}) => {
       evt?.stopPropagation?.()
       if (embed.presentation !== 'gif' && post?.uri) {
+        if (status === 'playing') {
+          ref.current?.togglePlayback()
+        }
+        setIsActive(false)
         navigation.navigate('VideoFeed', {
           type: 'feedgen',
           uri: VIDEO_FEED_URI,
@@ -145,7 +161,7 @@ function InnerWrapper({embed, post}: Props) {
         ref.current?.togglePlayback()
       }
     },
-    [embed.presentation, post?.uri, navigation],
+    [embed.presentation, post?.uri, navigation, status],
   )
 
   return (

@@ -4,6 +4,11 @@ import {
   QUANTZING_SERVICE,
 } from '#/lib/constants'
 import {IS_WEB} from '#/env'
+import {
+  type QuantyChatRequest,
+  type QuantyChatResponse,
+  sendQuantyChat,
+} from './quantyBridge'
 
 export type QuantyMode = 'ask' | 'deepsearch' | 'drafter' | 'pulse'
 
@@ -251,8 +256,9 @@ export function getQuantZingColors(
 function stripEmojiCharsOnly(text: string): string {
   return text
     .replace(/[0-9#*]\uFE0F?\u20E3/g, '')
+    .replace(/\uFE0E|\uFE0F|\u200D|\u20E3/g, '')
     .replace(
-      /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{25A0}-\u{25FF}\u{2B00}-\u{2BFF}\u{231A}-\u{231B}\u{23E9}-\u{23F3}\u{23F8}-\u{23FA}\u{203C}\u{2049}\u{2139}\u{2194}-\u{2199}\u{21A9}-\u{21AA}\u{FE0E}\u{FE0F}\u{200D}\u{20E3}\u{E0020}-\u{E007F}]/gu,
+      /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{25A0}-\u{25FF}\u{2B00}-\u{2BFF}\u{231A}-\u{231B}\u{23E9}-\u{23F3}\u{23F8}-\u{23FA}\u{203C}\u{2049}\u{2139}\u{2194}-\u{2199}\u{21A9}-\u{21AA}\u{E0020}-\u{E007F}]/gu,
       '',
     )
 }
@@ -292,7 +298,7 @@ export function getQuantZingApiOrigin(): string {
   if (IS_WEB && typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, '')
   }
-  return QUANTZING_SERVICE.replace(/\/+$/, '')
+  return String(QUANTZING_SERVICE).replace(/\/+$/, '')
 }
 
 export function getQuantOsBaseUrls() {
@@ -303,7 +309,7 @@ export function getQuantOsBaseUrls() {
       pay: '/api/quant-pay',
     }
   }
-  const base = QUANTZING_SERVICE.replace(/\/+$/, '')
+  const base = String(QUANTZING_SERVICE).replace(/\/+$/, '')
   return {
     ai: `${base}/api/quant-ai`,
     router: `${base}/api/quant-router`,
@@ -2865,7 +2871,7 @@ export type ProPlanId =
   | 'creator_studio'
 
 export interface ProPlan {
-  id: ProPlanId | string
+  id: ProPlanId | (string & {})
   name: string
   priceInr: number
   priceUsd: number
@@ -3156,15 +3162,46 @@ function formatApkSize(bytes: number): string {
   return `${mb.toFixed(1)} MB`
 }
 
+interface RawAppReleasePayload {
+  ok?: boolean
+  version?: string
+  domain?: string
+  pwaReady?: boolean
+  sizeBytes?: number
+  sizeLabel?: string
+  available?: boolean
+  downloadUrl?: string
+  sha256?: string
+  updatedAt?: string
+  androidApkSizeBytes?: number
+  androidApkSizeLabel?: string
+  androidApkAvailable?: boolean
+  androidApkUrl?: string
+  androidApkSha256?: string
+  androidApkUpdatedAt?: string
+  android?: {
+    available?: boolean
+    sizeBytes?: number
+    sizeLabel?: string
+    sha256?: string
+    downloadUrl?: string
+    updatedAt?: string
+  }
+  ios?: {
+    mobileconfigUrl?: string
+    pwaSupported?: boolean
+    appStoreStatus?: string
+  }
+}
+
 export async function fetchQuantZingAppRelease(): Promise<QuantZingAppRelease> {
-  const raw = await quantzingApiFetch<Record<string, any>>(
+  const raw = await quantzingApiFetch<RawAppReleasePayload>(
     `/api/quantzing/app-release?t=${Date.now()}`,
     {method: 'GET', timeoutMs: 5000},
   )
 
-  const androidRaw =
-    raw?.android && typeof raw.android === 'object' ? raw.android : {}
-  const iosRaw = raw?.ios && typeof raw.ios === 'object' ? raw.ios : {}
+  const androidRaw = raw?.android ?? {}
+  const iosRaw = raw?.ios ?? {}
 
   const sizeBytes = Number(
     androidRaw.sizeBytes ?? raw?.sizeBytes ?? raw?.androidApkSizeBytes ?? 0,
@@ -3225,5 +3262,191 @@ export async function fetchQuantZingAppRelease(): Promise<QuantZingAppRelease> {
         (typeof iosRaw.appStoreStatus === 'string' && iosRaw.appStoreStatus) ||
         'pending_macos_ipa_submission',
     },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quanty Real-Time Streaming Client
+// ---------------------------------------------------------------------------
+
+export interface QuantyStreamChatRequest extends QuantyChatRequest {
+  stream?: boolean
+  imageDataUrl?: string
+  imageBase64?: string
+}
+
+export interface QuantyStreamStatusEvent {
+  phase: string
+  label: string
+}
+
+export interface QuantyStreamCallbacks {
+  onStatus?: (status: QuantyStreamStatusEvent) => void
+  onDelta?: (delta: {text: string}) => void
+  onDone?: (response: QuantyChatResponse) => void
+  onError?: (error: Error) => void
+}
+
+/**
+ * Streams real-time Grok-style responses from Quanty AI via Server-Sent Events (SSE).
+ * Uses fetch + ReadableStream reader on Web with graceful fallback to sendQuantyChat on native.
+ */
+export async function streamQuantyChat(
+  payload: QuantyStreamChatRequest,
+  accessJwt?: string,
+  callbacks: QuantyStreamCallbacks = {},
+): Promise<QuantyChatResponse> {
+  const baseUrl = getQuantZingApiOrigin()
+  const cleanPrompt = stripEmojisAndSymbols(payload.prompt)
+
+  // Fallback to sendQuantyChat if streaming reader is unsupported
+  if (
+    typeof ReadableStream === 'undefined' ||
+    typeof TextDecoder === 'undefined'
+  ) {
+    try {
+      const fallback = await sendQuantyChat(
+        {
+          ...payload,
+          prompt: cleanPrompt,
+        },
+        accessJwt,
+      )
+      callbacks.onDone?.(fallback)
+      return fallback
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err))
+      callbacks.onError?.(error)
+      throw error
+    }
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  }
+  if (accessJwt && accessJwt.trim()) {
+    headers.Authorization = `Bearer ${accessJwt.trim()}`
+  }
+
+  try {
+    const res = await fetch(`${baseUrl}/api/quantzing/quanty/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...payload,
+        prompt: cleanPrompt,
+        stream: true,
+      }),
+    })
+
+    if (!res.ok) {
+      const errJson = (await res.json().catch(() => null)) as {
+        message?: string
+      } | null
+      const errMsg =
+        errJson?.message || `Quanty stream chat failed (${res.status})`
+      throw new Error(errMsg)
+    }
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const data = (await res.json()) as QuantyChatResponse
+      callbacks.onDone?.(data)
+      return data
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let currentEvent = 'message'
+    let finalPayload: QuantyChatResponse | null = null
+
+    while (true) {
+      const {done, value} = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, {stream: true})
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line) {
+          currentEvent = 'message'
+          continue
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+          continue
+        }
+        if (line.startsWith('data:')) {
+          const dataStr = line.slice(5).trim()
+          try {
+            const parsed = JSON.parse(dataStr) as unknown
+            if (currentEvent === 'status') {
+              callbacks.onStatus?.(parsed as QuantyStreamStatusEvent)
+            } else if (currentEvent === 'delta') {
+              callbacks.onDelta?.(parsed as {text: string})
+            } else if (currentEvent === 'done') {
+              finalPayload = parsed as QuantyChatResponse
+              callbacks.onDone?.(finalPayload)
+            } else if (currentEvent === 'error') {
+              const errObj = parsed as {message?: string}
+              throw new Error(errObj.message || 'Stream error')
+            }
+          } catch (jsonErr) {
+            if (currentEvent === 'delta') {
+              callbacks.onDelta?.({text: dataStr})
+            } else if (currentEvent === 'error') {
+              throw jsonErr instanceof Error
+                ? jsonErr
+                : new Error(String(jsonErr))
+            }
+          }
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      const line = buffer.trim()
+      if (line.startsWith('data:')) {
+        const dataStr = line.slice(5).trim()
+        try {
+          const parsed = JSON.parse(dataStr) as unknown
+          if (currentEvent === 'done') {
+            finalPayload = parsed as QuantyChatResponse
+            callbacks.onDone?.(finalPayload)
+          } else if (currentEvent === 'delta') {
+            callbacks.onDelta?.(parsed as {text: string})
+          }
+        } catch {
+          if (currentEvent === 'delta') {
+            callbacks.onDelta?.({text: dataStr})
+          }
+        }
+      }
+    }
+
+    if (finalPayload) {
+      return finalPayload
+    }
+
+    throw new Error('Stream completed without done event')
+  } catch (err) {
+    try {
+      const fallback = await sendQuantyChat(
+        {
+          ...payload,
+          prompt: cleanPrompt,
+        },
+        accessJwt,
+      )
+      callbacks.onDone?.(fallback)
+      return fallback
+    } catch {
+      const error = err instanceof Error ? err : new Error(String(err))
+      callbacks.onError?.(error)
+      throw error
+    }
   }
 }

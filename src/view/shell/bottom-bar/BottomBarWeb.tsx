@@ -135,6 +135,7 @@ export function BottomBarWeb() {
             web({
               backdropFilter: 'blur(18px)',
               WebkitBackdropFilter: 'blur(18px)',
+              transition: 'transform 220ms ease, opacity 180ms ease',
             }),
             footerMinimalShellTransform,
           ]}

@@ -339,6 +339,22 @@ export function VideoFeed() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [activeIndex, onClose, scrollToIndex])
 
+  // On unmount of VideoFeed, pause and clear src on all video elements inside scrollerRef.current
+  useEffect(() => {
+    return () => {
+      if (scrollerRef.current) {
+        scrollerRef.current.querySelectorAll('video').forEach(v => {
+          try {
+            v.pause()
+            v.muted = true
+            v.removeAttribute('src')
+            v.load()
+          } catch {}
+        })
+      }
+    }
+  }, [])
+
   // Track which vertical reel slide is currently snapped in view
   useEffect(() => {
     const root = scrollerRef.current
@@ -363,6 +379,64 @@ export function VideoFeed() {
     }
     return () => observer.disconnect()
   }, [reels])
+
+  // Lightweight onScroll listener (rAF) in addition to IntersectionObserver
+  useEffect(() => {
+    const scroller = scrollerRef.current
+    if (!scroller || reels.length === 0) return
+
+    let rafId: number | null = null
+    const handleScroll = () => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (!scroller) return
+        const h = scroller.clientHeight || window.innerHeight
+        if (h > 0) {
+          const rawIdx = Math.round(scroller.scrollTop / h)
+          const clamped = Math.max(0, Math.min(reels.length - 1, rawIdx))
+          setActiveIndex(clamped)
+          const videos = scroller.querySelectorAll('video')
+          videos.forEach(v => {
+            const slide = v.closest('[data-reel-index]')
+            const reelIdx = slide
+              ? Number(slide.getAttribute('data-reel-index'))
+              : null
+            if (reelIdx !== null && reelIdx !== clamped) {
+              try {
+                v.pause()
+                v.muted = true
+              } catch {}
+            }
+          })
+        }
+      })
+    }
+
+    scroller.addEventListener('scroll', handleScroll, {passive: true})
+    return () => {
+      scroller.removeEventListener('scroll', handleScroll)
+      if (rafId !== null) cancelAnimationFrame(rafId)
+    }
+  }, [reels.length])
+
+  // Pause and mute all video elements in scrollerRef that don't match activeIndex
+  useEffect(() => {
+    if (!scrollerRef.current) return
+    const videos = scrollerRef.current.querySelectorAll('video')
+    videos.forEach(v => {
+      const slide = v.closest('[data-reel-index]')
+      const reelIdx = slide
+        ? Number(slide.getAttribute('data-reel-index'))
+        : null
+      if (reelIdx !== null && reelIdx !== activeIndex) {
+        try {
+          v.pause()
+          v.muted = true
+        } catch {}
+      }
+    })
+  }, [activeIndex])
 
   return (
     <div
@@ -752,6 +826,8 @@ function ReelSlide({
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<Hls | null>(null)
+  const isActiveRef = useRef(isActive)
+  isActiveRef.current = isActive
   const isHlsPlaylist = useMemo(
     () => /\.m3u8(?:$|\?)/i.test(item.playlist),
     [item.playlist],
@@ -888,8 +964,8 @@ function ReelSlide({
   useEffect(() => {
     const v = videoRef.current
     if (!v) return
-    v.muted = muted
-  }, [muted, shouldMountVideo])
+    v.muted = muted || !isActive
+  }, [muted, isActive, shouldMountVideo])
 
   useEffect(() => {
     if (!isActive || typeof window === 'undefined') return
@@ -909,14 +985,35 @@ function ReelSlide({
         setIsBuffering(true)
       }
       if (mediaReady) {
-        void v.play().catch(() => {
-          // Browser autoplay policy fallback: retry muted
-          v.muted = true
-          v.play().catch(() => {})
-        })
+        void v
+          .play()
+          .then(() => {
+            if (!isActiveRef.current) {
+              v.pause()
+              v.muted = true
+            }
+          })
+          .catch(() => {
+            // Browser autoplay policy fallback: retry muted
+            if (!isActiveRef.current) {
+              v.pause()
+              v.muted = true
+              return
+            }
+            v.muted = true
+            v.play()
+              .then(() => {
+                if (!isActiveRef.current) {
+                  v.pause()
+                  v.muted = true
+                }
+              })
+              .catch(() => {})
+          })
       }
     } else if (!isActive || paused) {
       v.pause()
+      v.muted = true
       setIsBuffering(false)
       if (!isActive) {
         v.currentTime = 0
@@ -930,7 +1027,14 @@ function ReelSlide({
     if (!v) return
     if (v.paused) {
       setPaused(false)
-      v.play().catch(() => {})
+      v.play()
+        .then(() => {
+          if (!isActiveRef.current) {
+            v.pause()
+            v.muted = true
+          }
+        })
+        .catch(() => {})
     } else {
       setPaused(true)
       v.pause()
@@ -1224,7 +1328,7 @@ function ReelSlide({
           poster={item.thumbnail}
           playsInline
           loop
-          muted={muted}
+          muted={muted || !isActive}
           preload={isActive ? 'auto' : 'metadata'}
           onLoadStart={() => {
             if (isActive) setIsBuffering(true)
@@ -1233,10 +1337,20 @@ function ReelSlide({
             if (isActive) setIsBuffering(true)
           }}
           onCanPlay={() => {
+            const v = videoRef.current
+            if (!isActiveRef.current && v) {
+              v.pause()
+              v.muted = true
+            }
             setIsBuffering(false)
             setPlaybackFailed(false)
           }}
           onPlaying={() => {
+            const v = videoRef.current
+            if (!isActiveRef.current && v) {
+              v.pause()
+              v.muted = true
+            }
             setIsBuffering(false)
             setPlaybackFailed(false)
           }}
@@ -1250,11 +1364,23 @@ function ReelSlide({
           }}
           onEnded={e => {
             const el = e.currentTarget
+            if (!isActiveRef.current) {
+              el.pause()
+              el.muted = true
+              return
+            }
             el.currentTime = 0
             if (hlsRef.current) {
               hlsRef.current.startLoad(0)
             }
-            el.play().catch(() => {})
+            el.play()
+              .then(() => {
+                if (!isActiveRef.current) {
+                  el.pause()
+                  el.muted = true
+                }
+              })
+              .catch(() => {})
           }}
           onClick={onStageClick}
           onTimeUpdate={e => {
@@ -1319,7 +1445,14 @@ function ReelSlide({
               const v = videoRef.current
               if (v && !isHlsPlaylist) {
                 v.load()
-                v.play().catch(() => {})
+                v.play()
+                  .then(() => {
+                    if (!isActiveRef.current) {
+                      v.pause()
+                      v.muted = true
+                    }
+                  })
+                  .catch(() => {})
               }
             }}
             accessibilityRole="button"

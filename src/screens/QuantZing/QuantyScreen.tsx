@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -15,6 +16,7 @@ import {
 import {useSafeAreaInsets} from 'react-native-safe-area-context'
 import Svg, {Path} from 'react-native-svg'
 import {setStringAsync} from 'expo-clipboard'
+import * as ImagePicker from 'expo-image-picker'
 import {AtUri} from '@atproto/syntax'
 import {useNavigation, useRoute} from '@react-navigation/native'
 
@@ -28,6 +30,7 @@ import {
   type QuantyPostContext,
   type QuantySourceCitation,
   type QuantyTrendItem,
+  streamQuantyChat,
   stripEmojisAndSymbols,
 } from '#/lib/quantos/client'
 import {
@@ -42,7 +45,6 @@ import {
   type QuantySlashCommandHint,
   type QuantyThreadMessage,
   type QuantyThreadSummary,
-  sendQuantyChat,
   setActiveQuantySession,
   subscribeActiveQuantySession,
 } from '#/lib/quantos/quantyBridge'
@@ -62,6 +64,7 @@ import {Clock_Stroke2_Corner0_Rounded as HistoryIcon} from '#/components/icons/C
 import {Envelope_Stroke2_Corner0_Rounded as DmIcon} from '#/components/icons/Envelope'
 import {Globe_Stroke2_Corner0_Rounded as GlobeIcon} from '#/components/icons/Globe'
 import {Growth_Stroke2_Corner0_Rounded as AnalyticsIcon} from '#/components/icons/Growth'
+import {Image_Stroke2_Corner2_Rounded as Image_Stroke2_Corner0_Rounded} from '#/components/icons/Image'
 import {PageText_Stroke2_Corner0_Rounded as ArticleIcon} from '#/components/icons/Page'
 import {PaperPlane_Stroke2_Corner0_Rounded as SendIcon} from '#/components/icons/PaperPlane'
 import {PencilLine_Stroke2_Corner0_Rounded as DraftIcon} from '#/components/icons/Pencil'
@@ -323,6 +326,58 @@ function GrokThinkingIndicator({
   )
 }
 
+function PulsingCursor({color}: {color: string}) {
+  const opacity = useRef(new Animated.Value(1)).current
+
+  useEffect(() => {
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, {
+          toValue: 0.15,
+          duration: 380,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(opacity, {
+          toValue: 1,
+          duration: 380,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    )
+    animation.start()
+    return () => animation.stop()
+  }, [opacity])
+
+  return (
+    <Animated.View
+      accessibilityLabel="Generating response"
+      accessibilityHint=""
+      style={{
+        width: 8,
+        height: 16,
+        borderRadius: 2,
+        backgroundColor: color,
+        opacity,
+        marginLeft: 4,
+        marginTop: 4,
+        alignSelf: 'flex-start',
+      }}
+    />
+  )
+}
+
+interface QuantyScreenMessage extends QuantyThreadMessage {
+  imageDataUrl?: string
+}
+
+interface AttachedImage {
+  uri: string
+  dataUrl: string
+  mime?: string
+}
+
 interface SpeechRecognitionResultLike {
   0?: {transcript: string}
 }
@@ -429,9 +484,15 @@ export function QuantyScreen() {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(
     () => initialSession.threadId,
   )
-  const [messages, setMessages] = useState<QuantyThreadMessage[]>(
+  const [messages, setMessages] = useState<QuantyScreenMessage[]>(
     () => initialSession.messages,
   )
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null)
+  const [streamingStatusLabel, setStreamingStatusLabel] = useState<
+    string | null
+  >(null)
+  const [attachedImage, setAttachedImage] = useState<AttachedImage | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [savedThreads, setSavedThreads] = useState<QuantyThreadSummary[]>([])
   const [showThreadsDrawer, setShowThreadsDrawer] = useState(false)
   const [historySearch, setHistorySearch] = useState('')
@@ -478,7 +539,7 @@ export function QuantyScreen() {
 
   const inputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null)
   const autoRunKeyRef = useRef<string | null>(null)
-  const messagesRef = useRef<QuantyThreadMessage[]>(messages)
+  const messagesRef = useRef<QuantyScreenMessage[]>(messages)
   messagesRef.current = messages
   const activeThreadIdRef = useRef<string | null>(activeThreadId)
   activeThreadIdRef.current = activeThreadId
@@ -567,7 +628,7 @@ export function QuantyScreen() {
 
   const updateSessionMessages = useCallback(
     (
-      nextMessages: QuantyThreadMessage[],
+      nextMessages: QuantyScreenMessage[],
       nextThreadId: string | null = activeThreadIdRef.current,
     ) => {
       activeThreadIdRef.current = nextThreadId
@@ -586,6 +647,7 @@ export function QuantyScreen() {
     async (summary: QuantyThreadSummary) => {
       if (!accessJwt) return
       setShowThreadsDrawer(false)
+      setAttachedImage(null)
       try {
         const detail = await getQuantyThread(summary.id, accessJwt)
         if (detail) {
@@ -623,25 +685,88 @@ export function QuantyScreen() {
   const handleNewChat = useCallback(() => {
     updateSessionMessages([], null)
     setAttachedPost(null)
+    setAttachedImage(null)
     setInput('')
     setShowActionsMenu(false)
     setShowThreadsDrawer(false)
   }, [updateSessionMessages])
+
+  const handlePickImage = useCallback(async () => {
+    if (isSendingRef.current) return
+    if (IS_WEB && typeof document !== 'undefined') {
+      fileInputRef.current?.click()
+      return
+    }
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.7,
+        base64: true,
+      })
+      if (!result.canceled && result.assets?.[0]) {
+        const asset = result.assets[0]
+        const mime = asset.mimeType || 'image/jpeg'
+        const dataUrl = asset.base64
+          ? `data:${mime};base64,${asset.base64}`
+          : asset.uri
+        setAttachedImage({
+          uri: asset.uri,
+          dataUrl,
+          mime,
+        })
+      }
+    } catch {
+      Toast.show('Unable to select image. Please try again.', {
+        type: 'error',
+      })
+    }
+  }, [])
+
+  const handleWebFileChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0]
+      if (!file) return
+      if (!file.type.startsWith('image/')) {
+        Toast.show('Please select an image file.', {type: 'warning'})
+        return
+      }
+      const reader = new FileReader()
+      reader.onload = () => {
+        const dataUrl = reader.result as string
+        setAttachedImage({
+          uri: dataUrl,
+          dataUrl,
+          mime: file.type,
+        })
+      }
+      reader.readAsDataURL(file)
+      e.target.value = ''
+    },
+    [],
+  )
 
   const runQuery = useCallback(
     async (
       promptText: string,
       activeMode: QuantyBridgeMode,
       postCtx?: QuantyPostContext | null,
-      options?: {resetThread?: boolean; feedUri?: string},
+      options?: {
+        resetThread?: boolean
+        feedUri?: string
+        imageDataUrl?: string
+      },
     ) => {
+      const currentImage = options?.imageDataUrl || attachedImage?.dataUrl
       const cleanPrompt = stripEmojisAndSymbols(
         promptText.trim() ||
           (activeMode === 'pulse'
             ? "Summarize today's top stories on QuantZing"
-            : ''),
+            : currentImage
+              ? 'Analyze attached image'
+              : ''),
       )
-      if (!cleanPrompt || isSendingRef.current) return
+      if ((!cleanPrompt && !currentImage) || isSendingRef.current) return
 
       const effectiveMode: QuantyBridgeMode = cleanPrompt.startsWith('/')
         ? 'control'
@@ -651,12 +776,29 @@ export function QuantyScreen() {
         ? null
         : activeThreadIdRef.current
 
-      const userMsg: QuantyThreadMessage = {
-        id: `u_${Date.now()}`,
+      const userMsgId = `u_${Date.now()}`
+      const assistantMsgId = `a_${Date.now() + 1}`
+
+      const userMsg: QuantyScreenMessage = {
+        id: userMsgId,
         threadId: currentThreadId || 'local',
         role: 'user',
-        content: cleanPrompt,
+        content: cleanPrompt || 'Analyze attached image',
         mode: effectiveMode,
+        imageDataUrl: currentImage,
+        createdAt: new Date().toISOString(),
+      }
+
+      const initialAssistantMsg: QuantyScreenMessage = {
+        id: assistantMsgId,
+        threadId: currentThreadId || 'local',
+        role: 'assistant',
+        content: '',
+        mode: effectiveMode,
+        origin: 'quanty-knowledge',
+        citations: [],
+        toolTraces: [],
+        proposedActions: [],
         createdAt: new Date().toISOString(),
       }
 
@@ -668,21 +810,24 @@ export function QuantyScreen() {
           }))
 
       const optimisticMessages = options?.resetThread
-        ? [userMsg]
-        : [...messagesRef.current, userMsg]
+        ? [userMsg, initialAssistantMsg]
+        : [...messagesRef.current, userMsg, initialAssistantMsg]
 
       updateSessionMessages(optimisticMessages, currentThreadId)
       setInput('')
+      setAttachedImage(null)
       setShowActionsMenu(false)
       setIsSending(true)
       isSendingRef.current = true
+      setStreamingMsgId(assistantMsgId)
+      setStreamingStatusLabel('Analyzing...')
 
       try {
         let ensuredThreadId = currentThreadId
         if (hasSession && accessJwt && !ensuredThreadId) {
           const created = await createQuantyThread(
             {
-              title: cleanPrompt.slice(0, 72),
+              title: cleanPrompt.slice(0, 72) || 'Image Analysis',
               mode: effectiveMode,
               postContext: postCtx || null,
             },
@@ -693,49 +838,79 @@ export function QuantyScreen() {
           }
         }
 
-        let assistantMsg: QuantyThreadMessage
+        let streamedText = ''
 
         try {
-          const res = await sendQuantyChat(
+          const res = await streamQuantyChat(
             {
-              prompt: cleanPrompt,
+              prompt: cleanPrompt || 'Analyze attached image',
               mode: effectiveMode,
               postContext: postCtx || null,
               history: baseHistory,
               feedUri: options?.feedUri,
               threadId: ensuredThreadId || undefined,
               allowAutoReadTools: true,
+              imageDataUrl: currentImage,
             },
             accessJwt,
+            {
+              onStatus: statusEvt => {
+                if (statusEvt?.label) {
+                  setStreamingStatusLabel(statusEvt.label)
+                }
+              },
+              onDelta: delta => {
+                if (delta?.text) {
+                  streamedText += delta.text
+                  setMessages(prev =>
+                    prev.map(m =>
+                      m.id === assistantMsgId
+                        ? {...m, content: streamedText}
+                        : m,
+                    ),
+                  )
+                  messagesRef.current = messagesRef.current.map(m =>
+                    m.id === assistantMsgId
+                      ? {...m, content: streamedText}
+                      : m,
+                  )
+                }
+              },
+            },
           )
 
           const resolvedThreadId = res.threadId || ensuredThreadId || null
 
-          assistantMsg = {
-            id: `a_${Date.now()}`,
+          const assistantMsg: QuantyScreenMessage = {
+            id: assistantMsgId,
             threadId: resolvedThreadId || 'local',
             role: 'assistant',
-            content: stripEmojisAndSymbols(res.answer),
+            content: stripEmojisAndSymbols(res.answer || streamedText),
             mode: effectiveMode,
             origin: res.origin,
             provider: res.provider,
             model: res.model,
             latencyMs: res.latencyMs,
-            citations: res.citations,
-            toolTraces: res.toolTraces,
-            proposedActions: res.proposedActions,
+            citations: res.citations || [],
+            toolTraces: res.toolTraces || [],
+            proposedActions: res.proposedActions || [],
             suggestedZingDraft: res.suggestedZingDraft
               ? stripEmojisAndSymbols(res.suggestedZingDraft)
               : undefined,
             createdAt: new Date().toISOString(),
           }
 
+          const finalMessages = messagesRef.current.map(m =>
+            m.id === assistantMsgId ? assistantMsg : m,
+          )
+          updateSessionMessages(finalMessages, resolvedThreadId)
+
           if (hasSession && accessJwt && ensuredThreadId && !res.threadId) {
             await appendQuantyThreadMessage(
               ensuredThreadId,
               {
                 role: 'user',
-                content: cleanPrompt,
+                content: userMsg.content,
                 mode: effectiveMode,
               },
               accessJwt,
@@ -759,40 +934,44 @@ export function QuantyScreen() {
             ).catch(() => null)
           }
 
-          const finalMessages = [...optimisticMessages, assistantMsg]
-          updateSessionMessages(finalMessages, resolvedThreadId)
           if (hasSession && accessJwt) {
             void refreshThreads()
           }
-        } catch {
-          const fallbackRes = await askQuanty({
-            prompt: cleanPrompt,
-            mode: toLegacyQuantyMode(effectiveMode),
-            ownerId: currentAccount?.did || currentAccount?.handle || undefined,
-            postContext: postCtx || undefined,
-            history: baseHistory,
-            trendingTopics,
-            feedUri: options?.feedUri,
-          })
+        } catch (streamErr) {
+          if (!streamedText) {
+            const fallbackRes = await askQuanty({
+              prompt: cleanPrompt || 'Analyze attached image',
+              mode: toLegacyQuantyMode(effectiveMode),
+              ownerId: currentAccount?.did || currentAccount?.handle || undefined,
+              postContext: postCtx || undefined,
+              history: baseHistory,
+              trendingTopics,
+              feedUri: options?.feedUri,
+            })
 
-          assistantMsg = {
-            id: `a_${Date.now()}`,
-            threadId: ensuredThreadId || 'local',
-            role: 'assistant',
-            content: stripEmojisAndSymbols(fallbackRes.answer),
-            mode: effectiveMode,
-            origin: fallbackRes.origin,
-            provider: fallbackRes.provider,
-            latencyMs: fallbackRes.latencyMs,
-            citations: fallbackRes.citations,
-            suggestedZingDraft: fallbackRes.suggestedZingDraft
-              ? stripEmojisAndSymbols(fallbackRes.suggestedZingDraft)
-              : undefined,
-            createdAt: new Date().toISOString(),
+            const assistantMsg: QuantyScreenMessage = {
+              id: assistantMsgId,
+              threadId: ensuredThreadId || 'local',
+              role: 'assistant',
+              content: stripEmojisAndSymbols(fallbackRes.answer),
+              mode: effectiveMode,
+              origin: fallbackRes.origin,
+              provider: fallbackRes.provider,
+              latencyMs: fallbackRes.latencyMs,
+              citations: fallbackRes.citations || [],
+              suggestedZingDraft: fallbackRes.suggestedZingDraft
+                ? stripEmojisAndSymbols(fallbackRes.suggestedZingDraft)
+                : undefined,
+              createdAt: new Date().toISOString(),
+            }
+
+            const finalMessages = messagesRef.current.map(m =>
+              m.id === assistantMsgId ? assistantMsg : m,
+            )
+            updateSessionMessages(finalMessages, ensuredThreadId)
+          } else {
+            throw streamErr
           }
-
-          const finalMessages = [...optimisticMessages, assistantMsg]
-          updateSessionMessages(finalMessages, ensuredThreadId)
         }
       } catch {
         Toast.show(
@@ -804,13 +983,17 @@ export function QuantyScreen() {
       } finally {
         setIsSending(false)
         isSendingRef.current = false
+        setStreamingMsgId(null)
+        setStreamingStatusLabel(null)
       }
     },
     [
       accessJwt,
+      attachedImage?.dataUrl,
       currentAccount?.did,
       currentAccount?.handle,
       hasSession,
+      mode,
       refreshThreads,
       trendingTopics,
       updateSessionMessages,
@@ -819,7 +1002,7 @@ export function QuantyScreen() {
 
   const handleSubmitCurrent = useCallback(() => {
     const trimmed = input.trim()
-    if (!trimmed) return
+    if (!trimmed && !attachedImage) return
     const targetMode: QuantyBridgeMode = trimmed.startsWith('/')
       ? 'control'
       : mode === 'deepsearch'
@@ -828,7 +1011,7 @@ export function QuantyScreen() {
           ? 'deepsearch'
           : mode
     void runQuery(trimmed, targetMode, attachedPost)
-  }, [attachedPost, input, mode, runQuery, thinkActive])
+  }, [attachedImage, attachedPost, input, mode, runQuery, thinkActive])
 
   // Auto-run when opened from ANY Zing card's sparkle button or deep-link prompt
   useEffect(() => {
@@ -957,8 +1140,18 @@ export function QuantyScreen() {
       if (isSendingRef.current) return
       for (let i = assistantIndex - 1; i >= 0; i--) {
         const candidate = messagesRef.current[i]
-        if (candidate?.role === 'user' && candidate.content.trim()) {
-          void runQuery(candidate.content, candidate.mode || mode, attachedPost)
+        if (
+          candidate?.role === 'user' &&
+          (candidate.content.trim() || candidate.imageDataUrl)
+        ) {
+          void runQuery(
+            candidate.content,
+            candidate.mode || mode,
+            attachedPost,
+            candidate.imageDataUrl
+              ? {imageDataUrl: candidate.imageDataUrl}
+              : undefined,
+          )
           return
         }
       }
@@ -980,10 +1173,20 @@ export function QuantyScreen() {
       if (isSendingRef.current) return
       for (let i = assistantIndex - 1; i >= 0; i--) {
         const candidate = messagesRef.current[i]
-        if (candidate?.role === 'user' && candidate.content.trim()) {
+        if (
+          candidate?.role === 'user' &&
+          (candidate.content.trim() || candidate.imageDataUrl)
+        ) {
           setThinkActive(true)
           setSelectedHeaderMode('Think')
-          void runQuery(candidate.content, 'deepsearch', attachedPost)
+          void runQuery(
+            candidate.content,
+            'deepsearch',
+            attachedPost,
+            candidate.imageDataUrl
+              ? {imageDataUrl: candidate.imageDataUrl}
+              : undefined,
+          )
           return
         }
       }
@@ -1290,7 +1493,8 @@ export function QuantyScreen() {
 
   const renderGrokComposer = (variant: 'home' | 'chat') => {
     const isDeepSearch = mode === 'deepsearch'
-    const canSend = !isSending && input.trim().length > 0
+    const hasInputOrImage = input.trim().length > 0 || Boolean(attachedImage)
+    const canSend = !isSending && hasInputOrImage
 
     return (
       <View style={[a.w_full, a.gap_xs]}>
@@ -1316,6 +1520,60 @@ export function QuantyScreen() {
               transition: 'border-color 140ms ease, box-shadow 140ms ease',
             }),
           ]}>
+          {attachedImage && (
+            <View
+              testID="quantyAttachedImagePreview"
+              style={[
+                a.flex_row,
+                a.align_center,
+                a.gap_xs,
+                {
+                  alignSelf: 'flex-start',
+                  backgroundColor: userBubbleBg,
+                  borderRadius: 12,
+                  padding: 4,
+                  paddingRight: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  maxWidth: '100%',
+                },
+              ]}>
+              <Image
+                source={{uri: attachedImage.uri || attachedImage.dataUrl}}
+                style={{width: 32, height: 32, borderRadius: 8}}
+                resizeMode="cover"
+                accessibilityIgnoresInvertColors
+              />
+              <Text
+                numberOfLines={1}
+                style={[
+                  a.text_xs,
+                  a.font_semi_bold,
+                  {color: colors.text, maxWidth: 140},
+                ]}>
+                Image attached
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Remove image"
+                accessibilityHint=""
+                onPress={() => setAttachedImage(null)}
+                hitSlop={8}
+                style={[a.p_2xs, web({cursor: 'pointer'})]}>
+                <CloseIcon size="xs" fill={colors.muted} />
+              </Pressable>
+            </View>
+          )}
+          {IS_WEB && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              style={{display: 'none'}}
+              onChange={handleWebFileChange}
+            />
+          )}
+
           <TextInput
             ref={inputRef}
             testID={
@@ -1385,8 +1643,26 @@ export function QuantyScreen() {
 
           {/* Bottom Bar Inside Composer Card */}
           <View
-            style={[a.flex_row, a.align_center, a.justify_between, a.gap_xs]}>
-            <View style={[a.flex_row, a.align_center, {gap: 6}]}>
+            style={[
+              a.flex_row,
+              a.align_center,
+              a.justify_between,
+              {
+                gap: 4,
+                width: '100%',
+                flexWrap: 'nowrap',
+              },
+            ]}>
+            <View
+              style={[
+                a.flex_row,
+                a.align_center,
+                {
+                  gap: 4,
+                  flexShrink: 1,
+                  minWidth: 0,
+                },
+              ]}>
               {/* DeepSearch Toggle */}
               <Pressable
                 testID="quantyDeepSearchToggle"
@@ -1405,9 +1681,9 @@ export function QuantyScreen() {
                   a.align_center,
                   a.rounded_full,
                   {
-                    gap: 5,
+                    gap: 4,
                     height: 32,
-                    paddingHorizontal: 11,
+                    paddingHorizontal: gtMobile ? 10 : 8,
                     backgroundColor: isDeepSearch
                       ? activeToggleBg
                       : 'transparent',
@@ -1449,9 +1725,9 @@ export function QuantyScreen() {
                   a.align_center,
                   a.rounded_full,
                   {
-                    gap: 5,
+                    gap: 4,
                     height: 32,
-                    paddingHorizontal: 11,
+                    paddingHorizontal: gtMobile ? 10 : 8,
                     backgroundColor: thinkActive
                       ? activeToggleBg
                       : 'transparent',
@@ -1472,6 +1748,36 @@ export function QuantyScreen() {
                   ]}>
                   Think
                 </Text>
+              </Pressable>
+
+              {/* Image / Photo Upload Button */}
+              <Pressable
+                testID="quantyImageUploadBtn"
+                accessibilityRole="button"
+                accessibilityLabel="Attach image"
+                accessibilityHint=""
+                disabled={isSending}
+                onPress={handlePickImage}
+                style={[
+                  a.align_center,
+                  a.justify_center,
+                  a.rounded_full,
+                  {
+                    width: 32,
+                    height: 32,
+                    backgroundColor: attachedImage
+                      ? activeToggleBg
+                      : 'transparent',
+                    borderWidth: 1,
+                    borderColor: attachedImage ? colors.accent : colors.border,
+                    opacity: isSending ? 0.45 : 1,
+                  },
+                  web({cursor: 'pointer'}),
+                ]}>
+                <Image_Stroke2_Corner0_Rounded
+                  size="xs"
+                  fill={attachedImage ? colors.accent : colors.text}
+                />
               </Pressable>
 
               {/* Subtle + Actions Popover Button */}
@@ -1513,45 +1819,52 @@ export function QuantyScreen() {
               }
               accessibilityRole="button"
               accessibilityLabel={
-                input.trim()
+                hasInputOrImage
                   ? 'Send prompt to Quanty'
                   : isListening
                     ? 'Stop listening'
                     : 'Speak'
               }
               accessibilityHint=""
-              disabled={isSending || (input.trim().length > 0 && !canSend)}
-              onPress={input.trim() ? handleSubmitCurrent : handleToggleSpeak}
+              disabled={isSending || (hasInputOrImage && !canSend)}
+              onPress={hasInputOrImage ? handleSubmitCurrent : handleToggleSpeak}
               style={[
                 a.align_center,
                 a.justify_center,
                 a.rounded_full,
-                input.trim()
+                hasInputOrImage
                   ? {
                       width: 36,
                       height: 36,
                       backgroundColor: colors.ctaBg,
                       opacity: canSend ? 1 : 0.35,
                     }
-                  : {
-                      height: 36,
-                      paddingHorizontal: 14,
-                      flexDirection: 'row',
-                      gap: 6,
-                      backgroundColor: colors.isLight ? '#0F1419' : '#FFFFFF',
-                      opacity: 1,
-                    },
+                  : gtMobile
+                    ? {
+                        height: 36,
+                        paddingHorizontal: 14,
+                        flexDirection: 'row',
+                        gap: 6,
+                        backgroundColor: colors.isLight ? '#0F1419' : '#FFFFFF',
+                        opacity: 1,
+                      }
+                    : {
+                        width: 36,
+                        height: 36,
+                        backgroundColor: colors.isLight ? '#0F1419' : '#FFFFFF',
+                        opacity: 1,
+                      },
                 web({
                   cursor: 'pointer',
                   transition: 'all 160ms cubic-bezier(0.2, 0, 0, 1)',
-                  boxShadow: !input.trim()
+                  boxShadow: !hasInputOrImage
                     ? colors.isLight
                       ? '0 2px 8px rgba(15, 20, 25, 0.15)'
                       : '0 2px 8px rgba(255, 255, 255, 0.15)'
                     : 'none',
                 }),
               ]}>
-              {input.trim() ? (
+              {hasInputOrImage ? (
                 <ArrowUpIcon size="sm" fill={colors.ctaText} />
               ) : (
                 <>
@@ -1559,17 +1872,19 @@ export function QuantyScreen() {
                     size={14}
                     fill={colors.isLight ? '#FFFFFF' : '#0F1419'}
                   />
-                  <Text
-                    style={[
-                      a.text_xs,
-                      a.font_bold,
-                      {
-                        color: colors.isLight ? '#FFFFFF' : '#0F1419',
-                        letterSpacing: -0.1,
-                      },
-                    ]}>
-                    {isListening ? 'Listening...' : 'Speak'}
-                  </Text>
+                  {gtMobile && (
+                    <Text
+                      style={[
+                        a.text_xs,
+                        a.font_bold,
+                        {
+                          color: colors.isLight ? '#FFFFFF' : '#0F1419',
+                          letterSpacing: -0.1,
+                        },
+                      ]}>
+                      {isListening ? 'Listening...' : 'Speak'}
+                    </Text>
+                  )}
                 </>
               )}
             </Pressable>
@@ -2297,6 +2612,24 @@ export function QuantyScreen() {
                               backgroundColor: userBubbleBg,
                             },
                           ]}>
+                          {msg.imageDataUrl && (
+                            <View
+                              style={[
+                                a.mb_xs,
+                                {borderRadius: 12, overflow: 'hidden'},
+                              ]}>
+                              <Image
+                                source={{uri: msg.imageDataUrl}}
+                                style={{
+                                  width: 140,
+                                  height: 140,
+                                  borderRadius: 12,
+                                }}
+                                resizeMode="cover"
+                                accessibilityIgnoresInvertColors
+                              />
+                            </View>
+                          )}
                           <Text
                             style={[
                               a.text_sm,
@@ -2314,6 +2647,7 @@ export function QuantyScreen() {
                   }
 
                   const isCopied = copiedMsgId === msg.id
+                  const isStreamingThis = isSending && streamingMsgId === msg.id
 
                   return (
                     <View key={msg.id} style={[a.gap_sm]}>
@@ -2328,24 +2662,41 @@ export function QuantyScreen() {
                           ]}>
                           Quanty
                         </Text>
+                        {isStreamingThis && (
+                          <Text style={[a.text_xs, {color: colors.muted}]}>
+                            {streamingStatusLabel || 'Thinking...'}
+                          </Text>
+                        )}
                       </View>
 
                       {/* Whisper-quiet tool trace caption (hidden if no tools ran) */}
                       <QuantyToolTrace traces={msg.toolTraces} />
 
-                      {/* Borderless Editorial Markdown Body */}
-                      <View style={{paddingVertical: 2}}>
-                        <QuantyMarkdown
-                          content={msg.content}
-                          citations={msg.citations}
-                          onPressCitation={handleOpenCitation}
-                          onPressHandle={handlePressHandle}
-                          onPressTag={handlePressTag}
+                      {/* Borderless Editorial Markdown Body or Thinking Indicator */}
+                      {msg.content ? (
+                        <View style={{paddingVertical: 2}}>
+                          <QuantyMarkdown
+                            content={msg.content}
+                            citations={msg.citations}
+                            onPressCitation={handleOpenCitation}
+                            onPressHandle={handlePressHandle}
+                            onPressTag={handlePressTag}
+                          />
+                          {isStreamingThis && (
+                            <PulsingCursor color={colors.accent} />
+                          )}
+                        </View>
+                      ) : isStreamingThis ? (
+                        <GrokThinkingIndicator
+                          label={streamingStatusLabel || 'Analyzing...'}
+                          mutedColor={colors.muted}
+                          textColor={colors.text}
                         />
-                      </View>
+                      ) : null}
 
                       {/* Native X/Grok Action Confirmation Cards */}
-                      {msg.proposedActions &&
+                      {!isStreamingThis &&
+                        msg.proposedActions &&
                         msg.proposedActions.length > 0 && (
                           <View style={[a.gap_sm, a.pt_xs]}>
                             {msg.proposedActions.map(actionCard => (
@@ -2358,7 +2709,7 @@ export function QuantyScreen() {
                         )}
 
                       {/* Optional Suggested Zing Preview */}
-                      {msg.suggestedZingDraft && (
+                      {!isStreamingThis && msg.suggestedZingDraft && (
                         <View
                           style={[
                             a.p_md,
@@ -2470,214 +2821,218 @@ export function QuantyScreen() {
                       )}
 
                       {/* Grok Action Row: Copy · Post as Zing · Retry · ThumbsUp/Down · Think harder */}
-                      <View
-                        style={[
-                          a.flex_row,
-                          a.align_center,
-                          a.flex_wrap,
-                          {gap: 4, paddingTop: 4},
-                        ]}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Copy response"
-                          accessibilityHint=""
-                          onPress={() => void handleCopy(msg.id, msg.content)}
+                      {!isStreamingThis && (
+                        <View
                           style={[
                             a.flex_row,
                             a.align_center,
-                            a.rounded_full,
-                            {
-                              gap: 5,
-                              paddingHorizontal: 9,
-                              paddingVertical: 5,
-                            },
-                            web({cursor: 'pointer'}),
+                            a.flex_wrap,
+                            {gap: 4, paddingTop: 4},
                           ]}>
-                          {isCopied ? (
-                            <CheckIcon size="xs" fill={colors.rezing} />
-                          ) : (
-                            <CopyIcon size="xs" fill={colors.muted} />
-                          )}
-                          <Text
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Copy response"
+                            accessibilityHint=""
+                            onPress={() => void handleCopy(msg.id, msg.content)}
                             style={[
-                              a.text_xs,
-                              a.font_semi_bold,
+                              a.flex_row,
+                              a.align_center,
+                              a.rounded_full,
                               {
-                                color: isCopied ? colors.rezing : colors.muted,
+                                gap: 5,
+                                paddingHorizontal: 9,
+                                paddingVertical: 5,
                               },
+                              web({cursor: 'pointer'}),
                             ]}>
-                            {isCopied ? 'Copied' : 'Copy'}
-                          </Text>
-                        </Pressable>
+                            {isCopied ? (
+                              <CheckIcon size="xs" fill={colors.rezing} />
+                            ) : (
+                              <CopyIcon size="xs" fill={colors.muted} />
+                            )}
+                            <Text
+                              style={[
+                                a.text_xs,
+                                a.font_semi_bold,
+                                {
+                                  color: isCopied ? colors.rezing : colors.muted,
+                                },
+                              ]}>
+                              {isCopied ? 'Copied' : 'Copy'}
+                            </Text>
+                          </Pressable>
 
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Post as Zing"
-                          accessibilityHint=""
-                          onPress={() => handleSendAsZing(msg)}
-                          style={[
-                            a.flex_row,
-                            a.align_center,
-                            a.rounded_full,
-                            {
-                              gap: 5,
-                              paddingHorizontal: 9,
-                              paddingVertical: 5,
-                            },
-                            web({cursor: 'pointer'}),
-                          ]}>
-                          <SendIcon size="xs" fill={colors.muted} />
-                          <Text
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Post as Zing"
+                            accessibilityHint=""
+                            onPress={() => handleSendAsZing(msg)}
                             style={[
-                              a.text_xs,
-                              a.font_semi_bold,
-                              {color: colors.muted},
+                              a.flex_row,
+                              a.align_center,
+                              a.rounded_full,
+                              {
+                                gap: 5,
+                                paddingHorizontal: 9,
+                                paddingVertical: 5,
+                              },
+                              web({cursor: 'pointer'}),
                             ]}>
-                            Post as Zing
-                          </Text>
-                        </Pressable>
+                            <SendIcon size="xs" fill={colors.muted} />
+                            <Text
+                              style={[
+                                a.text_xs,
+                                a.font_semi_bold,
+                                {color: colors.muted},
+                              ]}>
+                              Post as Zing
+                            </Text>
+                          </Pressable>
 
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Retry response"
-                          accessibilityHint=""
-                          disabled={isSending}
-                          onPress={() => handleRetryAssistant(msgIdx)}
-                          style={[
-                            a.flex_row,
-                            a.align_center,
-                            a.rounded_full,
-                            {
-                              gap: 5,
-                              paddingHorizontal: 9,
-                              paddingVertical: 5,
-                              opacity: isSending ? 0.45 : 1,
-                            },
-                            web({cursor: 'pointer'}),
-                          ]}>
-                          <RefreshIcon size="xs" fill={colors.muted} />
-                          <Text
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Retry response"
+                            accessibilityHint=""
+                            disabled={isSending}
+                            onPress={() => handleRetryAssistant(msgIdx)}
                             style={[
-                              a.text_xs,
-                              a.font_semi_bold,
-                              {color: colors.muted},
+                              a.flex_row,
+                              a.align_center,
+                              a.rounded_full,
+                              {
+                                gap: 5,
+                                paddingHorizontal: 9,
+                                paddingVertical: 5,
+                                opacity: isSending ? 0.45 : 1,
+                              },
+                              web({cursor: 'pointer'}),
                             ]}>
-                            Retry
-                          </Text>
-                        </Pressable>
+                            <RefreshIcon size="xs" fill={colors.muted} />
+                            <Text
+                              style={[
+                                a.text_xs,
+                                a.font_semi_bold,
+                                {color: colors.muted},
+                              ]}>
+                              Retry
+                            </Text>
+                          </Pressable>
 
-                        {/* Thumbs Up feedback */}
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Good response"
-                          accessibilityHint=""
-                          onPress={() => {
-                            setFeedbackMap(prev => ({
-                              ...prev,
-                              [msg.id]:
-                                prev[msg.id] === 'up' ? undefined : 'up',
-                            }))
-                            Toast.show('Feedback recorded')
-                          }}
-                          style={[
-                            a.align_center,
-                            a.justify_center,
-                            a.rounded_full,
-                            {
-                              width: 28,
-                              height: 28,
-                              backgroundColor:
+                          {/* Thumbs Up feedback */}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Good response"
+                            accessibilityHint=""
+                            onPress={() => {
+                              setFeedbackMap(prev => ({
+                                ...prev,
+                                [msg.id]:
+                                  prev[msg.id] === 'up' ? undefined : 'up',
+                              }))
+                              Toast.show('Feedback recorded')
+                            }}
+                            style={[
+                              a.align_center,
+                              a.justify_center,
+                              a.rounded_full,
+                              {
+                                width: 28,
+                                height: 28,
+                                backgroundColor:
+                                  feedbackMap[msg.id] === 'up'
+                                    ? colors.accentSubtle
+                                    : 'transparent',
+                              },
+                              web({cursor: 'pointer'}),
+                            ]}>
+                            <ThumbsUpIcon
+                              size={14}
+                              fill={
                                 feedbackMap[msg.id] === 'up'
-                                  ? colors.accentSubtle
-                                  : 'transparent',
-                            },
-                            web({cursor: 'pointer'}),
-                          ]}>
-                          <ThumbsUpIcon
-                            size={14}
-                            fill={
-                              feedbackMap[msg.id] === 'up'
-                                ? colors.accent
-                                : colors.muted
-                            }
-                          />
-                        </Pressable>
+                                  ? colors.accent
+                                  : colors.muted
+                              }
+                            />
+                          </Pressable>
 
-                        {/* Thumbs Down feedback */}
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Poor response"
-                          accessibilityHint=""
-                          onPress={() => {
-                            setFeedbackMap(prev => ({
-                              ...prev,
-                              [msg.id]:
-                                prev[msg.id] === 'down' ? undefined : 'down',
-                            }))
-                            Toast.show('Feedback recorded')
-                          }}
-                          style={[
-                            a.align_center,
-                            a.justify_center,
-                            a.rounded_full,
-                            {
-                              width: 28,
-                              height: 28,
-                              backgroundColor:
-                                feedbackMap[msg.id] === 'down'
-                                  ? 'rgba(244, 33, 46, 0.12)'
-                                  : 'transparent',
-                            },
-                            web({cursor: 'pointer'}),
-                          ]}>
-                          <ThumbsDownIcon
-                            size={14}
-                            fill={
-                              feedbackMap[msg.id] === 'down'
-                                ? colors.danger
-                                : colors.muted
-                            }
-                          />
-                        </Pressable>
-
-                        {/* Grok "Think harder" Action Pill */}
-                        <Pressable
-                          testID="quantyThinkHarderBtn"
-                          accessibilityRole="button"
-                          accessibilityLabel="Think harder on this prompt"
-                          accessibilityHint=""
-                          disabled={isSending}
-                          onPress={() => handleThinkHarder(msgIdx)}
-                          style={[
-                            a.flex_row,
-                            a.align_center,
-                            a.rounded_full,
-                            {
-                              gap: 5,
-                              marginLeft: 4,
-                              paddingHorizontal: 11,
-                              paddingVertical: 5,
-                              backgroundColor: userBubbleBg,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              opacity: isSending ? 0.45 : 1,
-                            },
-                            web({cursor: 'pointer'}),
-                          ]}>
-                          <AtomIcon size="xs" fill={colors.accent} />
-                          <Text
+                          {/* Thumbs Down feedback */}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Poor response"
+                            accessibilityHint=""
+                            onPress={() => {
+                              setFeedbackMap(prev => ({
+                                ...prev,
+                                [msg.id]:
+                                  prev[msg.id] === 'down' ? undefined : 'down',
+                              }))
+                              Toast.show('Feedback recorded')
+                            }}
                             style={[
-                              a.text_xs,
-                              a.font_bold,
-                              {color: colors.accent},
+                              a.align_center,
+                              a.justify_center,
+                              a.rounded_full,
+                              {
+                                width: 28,
+                                height: 28,
+                                backgroundColor:
+                                  feedbackMap[msg.id] === 'down'
+                                    ? 'rgba(244, 33, 46, 0.12)'
+                                    : 'transparent',
+                              },
+                              web({cursor: 'pointer'}),
                             ]}>
-                            Think harder
-                          </Text>
-                        </Pressable>
-                      </View>
+                            <ThumbsDownIcon
+                              size={14}
+                              fill={
+                                feedbackMap[msg.id] === 'down'
+                                  ? colors.danger
+                                  : colors.muted
+                              }
+                            />
+                          </Pressable>
+
+                          {/* Grok "Think harder" Action Pill */}
+                          <Pressable
+                            testID="quantyThinkHarderBtn"
+                            accessibilityRole="button"
+                            accessibilityLabel="Think harder on this prompt"
+                            accessibilityHint=""
+                            disabled={isSending}
+                            onPress={() => handleThinkHarder(msgIdx)}
+                            style={[
+                              a.flex_row,
+                              a.align_center,
+                              a.rounded_full,
+                              {
+                                gap: 5,
+                                marginLeft: 4,
+                                paddingHorizontal: 11,
+                                paddingVertical: 5,
+                                backgroundColor: userBubbleBg,
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                opacity: isSending ? 0.45 : 1,
+                              },
+                              web({cursor: 'pointer'}),
+                            ]}>
+                            <AtomIcon size="xs" fill={colors.accent} />
+                            <Text
+                              style={[
+                                a.text_xs,
+                                a.font_bold,
+                                {color: colors.accent},
+                              ]}>
+                              Think harder
+                            </Text>
+                          </Pressable>
+                        </View>
+                      )}
 
                       {/* Contextual Follow-up Suggestion Pills below latest Assistant message */}
-                      {msgIdx === messages.length - 1 && !isSending && (
+                      {!isStreamingThis &&
+                        msgIdx === messages.length - 1 &&
+                        !isSending && (
                         <View
                           style={[
                             a.flex_row,
@@ -2736,7 +3091,7 @@ export function QuantyScreen() {
                   )
                 })}
 
-                {isSending && (
+                {isSending && !streamingMsgId && (
                   <GrokThinkingIndicator
                     label={
                       mode === 'deepsearch'

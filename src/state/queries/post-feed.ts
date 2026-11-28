@@ -616,13 +616,14 @@ function assertSomePostsPassModeration(
   feed: app.bsky.feed.defs.FeedViewPost[],
   moderationPrefs: ModerationPrefs,
 ) {
-  // no posts in this feed
-  if (feed.length === 0) return true
+  // no posts in this feed or empty feed
+  if (!feed || feed.length === 0) return true
 
   // assume false
   let somePostsPassModeration = false
 
   for (const item of feed) {
+    if (!item?.post) continue
     const moderation = moderatePost(item.post, {
       userDid: undefined,
       prefs: moderationPrefs,
@@ -631,6 +632,7 @@ function assertSomePostsPassModeration(
     if (!moderation.ui('contentList').filter) {
       // we have a sfw post
       somePostsPassModeration = true
+      break
     }
   }
 

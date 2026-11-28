@@ -141,6 +141,21 @@ export function HomeHeader(
     )
   }, [_, timelinesControl])
 
+  const onSelectTopicTab = useCallback(
+    (topicId: string) => {
+      const targetIndex = feeds.findIndex(f => {
+        return (
+          f.uri.endsWith(`/${topicId}`) ||
+          f.displayName.toLowerCase() === topicId.toLowerCase()
+        )
+      })
+      if (targetIndex !== -1 && onSelectProp) {
+        onSelectProp(targetIndex)
+      }
+    },
+    [feeds, onSelectProp],
+  )
+
   return (
     <>
       <HomeHeaderLayout tabBarAnchor={props.tabBarAnchor}>
@@ -160,7 +175,10 @@ export function HomeHeader(
         />
       </HomeHeaderLayout>
       <SnoozeTopicsModal control={snoozeTopicsControl} />
-      <TimelinesModal control={timelinesControl} />
+      <TimelinesModal
+        control={timelinesControl}
+        onSelectTopicTab={onSelectTopicTab}
+      />
     </>
   )
 }

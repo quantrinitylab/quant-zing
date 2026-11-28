@@ -13,10 +13,11 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context'
 import {EventEmitter} from 'eventemitter3'
 
 import {ScrollProvider} from '#/lib/ScrollContext'
+import {useMinimalShellMode} from '#/state/shell/minimal-mode'
 import {useShellLayout} from '#/state/shell/shell-layout'
 import {IS_LIQUID_GLASS, IS_NATIVE, IS_WEB} from '#/env'
 
-const WEB_HIDE_SHELL_THRESHOLD = 200
+const WEB_HIDE_SHELL_THRESHOLD = 80
 
 const HomeHeaderModeContext = createContext<SharedValue<number> | null>(null)
 HomeHeaderModeContext.displayName = 'HomeHeaderModeContext'
@@ -99,6 +100,7 @@ export function useHomeHeaderTransform() {
 export function MainScrollProvider({children}: {children: React.ReactNode}) {
   const {headerHeight} = useShellLayout()
   const headerMode = useHomeHeaderMode()
+  const {footerMode} = useMinimalShellMode()
   const {top: topInset} = useSafeAreaInsets()
   const headerPinnedHeight = IS_NATIVE ? topInset : 0
   const startDragOffset = useSharedValue<number | null>(null)
@@ -108,14 +110,14 @@ export function MainScrollProvider({children}: {children: React.ReactNode}) {
   const setMode = useCallback(
     (v: boolean) => {
       'worklet'
-      headerMode.set(
-        withSpring(v ? 1 : 0, {
-          ...Reanimated3DefaultSpringConfig,
-          overshootClamping: true,
-        }),
-      )
+      const next = withSpring(v ? 1 : 0, {
+        ...Reanimated3DefaultSpringConfig,
+        overshootClamping: true,
+      })
+      headerMode.set(next)
+      footerMode.set(next)
     },
-    [headerMode],
+    [headerMode, footerMode],
   )
 
   useEffect(() => {
@@ -219,7 +221,9 @@ export function MainScrollProvider({children}: {children: React.ReactNode}) {
         const newValue = clamp(startModeValue + dProgress, 0, 1)
         if (newValue !== headerMode.get()) {
           // Manually adjust the value. This won't be (and shouldn't be) animated.
+          // Keep the footer in lockstep so the bottom bar tracks the header.
           headerMode.set(newValue)
+          footerMode.set(newValue)
         }
       } else {
         if (didJustRestoreScroll.get()) {
@@ -232,9 +236,15 @@ export function MainScrollProvider({children}: {children: React.ReactNode}) {
         const dy = offsetY - (startDragOffset.get() ?? 0)
         startDragOffset.set(offsetY)
 
-        if (dy < 0 || offsetY < WEB_HIDE_SHELL_THRESHOLD) {
+        if (offsetY < WEB_HIDE_SHELL_THRESHOLD) {
+          // Returning near the top always brings both bars back.
           setMode(false)
-        } else if (dy > 0) {
+        } else if (dy < -2) {
+          // Upward scroll reveals both bars.
+          setMode(false)
+        } else if (dy > 2) {
+          // Downward scroll past the threshold hides both bars. The 2px guard
+          // keeps sub-pixel jitter from flickering the shell.
           setMode(true)
         }
       }
@@ -243,6 +253,7 @@ export function MainScrollProvider({children}: {children: React.ReactNode}) {
       headerHeight,
       headerPinnedHeight,
       headerMode,
+      footerMode,
       setMode,
       startDragOffset,
       startMode,

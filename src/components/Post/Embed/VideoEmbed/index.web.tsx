@@ -9,7 +9,7 @@ import {
 import {Pressable, View} from 'react-native'
 import {msg} from '@lingui/core/macro'
 import {useLingui} from '@lingui/react'
-import {useNavigation} from '@react-navigation/native'
+import {useIsFocused, useNavigation} from '@react-navigation/native'
 
 import {getCurrentState, useOnAppStateChange} from '#/lib/appState'
 import {VIDEO_FEED_URI} from '#/lib/constants'
@@ -51,6 +51,7 @@ export function VideoEmbed({
   const t = useTheme()
   const {_} = useLingui()
   const navigation = useNavigation<NavigationProp>()
+  const isFocused = useIsFocused()
   const ref = useRef<HTMLDivElement>(null)
   const {
     active: activeFromContext,
@@ -68,7 +69,16 @@ export function VideoEmbed({
 
   const isGif = embed.presentation === 'gif'
   // GIFs don't participate in the "one video at a time" system
-  const active = isGif || activeFromContext
+  const active = isFocused && (isGif || activeFromContext)
+
+  useEffect(() => {
+    if (!isFocused && ref.current) {
+      ref.current.querySelectorAll('video').forEach(v => {
+        v.pause()
+        v.muted = true
+      })
+    }
+  }, [isFocused])
   const [durationTracker] = useState(() => {
     const tracker = createPlaybackDurationTracker({
       enabled: !isGif,
@@ -185,6 +195,12 @@ export function VideoEmbed({
   const handleVideoClick = useCallback(
     (evt: React.MouseEvent) => {
       evt.stopPropagation()
+      if (ref.current) {
+        ref.current.querySelectorAll('video').forEach(v => {
+          v.pause()
+          v.muted = true
+        })
+      }
       if (!isGif && post?.uri) {
         navigation.navigate('VideoFeed', {
           type: 'feedgen',
@@ -291,6 +307,12 @@ export function VideoEmbed({
           accessibilityHint=""
           onPress={evt => {
             evt.stopPropagation()
+            if (ref.current) {
+              ref.current.querySelectorAll('video').forEach(v => {
+                v.pause()
+                v.muted = true
+              })
+            }
             navigation.navigate('VideoFeed', {
               type: 'feedgen',
               uri: VIDEO_FEED_URI,

@@ -2,6 +2,7 @@ import {
   Children,
   type JSX,
   useCallback,
+  useEffect,
   useImperativeHandle,
   useRef,
   useState,
@@ -57,11 +58,21 @@ export function Pager({
   const scrollYs = useRef<Array<number | null>>([])
   const anchorRef = useRef(null)
 
+  const childCount = Children.count(children)
+  const safeSelectedPage = Math.min(selectedPage, Math.max(0, childCount - 1))
+
+  useEffect(() => {
+    if (childCount > 0 && selectedPage >= childCount) {
+      setSelectedPage(0)
+      onPageSelected?.(0)
+    }
+  }, [childCount, selectedPage, onPageSelected])
+
   /*
    * There is no drag gesture on web; these exist to satisfy the shared
    * RenderTabBarFnProps contract and never change.
    */
-  const dragProgress = useSharedValue(selectedPage)
+  const dragProgress = useSharedValue(safeSelectedPage)
   const dragState = useSharedValue<'idle' | 'dragging' | 'settling'>('idle')
 
   const onTabBarSelect = useCallback(
@@ -78,9 +89,9 @@ export function Pager({
 
       onTabPressed?.(index)
       if (isSticking) {
-        scrollYs.current[selectedPage] = window.scrollY
+        scrollYs.current[safeSelectedPage] = window.scrollY
       } else {
-        scrollYs.current[selectedPage] = null
+        scrollYs.current[safeSelectedPage] = null
       }
       flushSync(() => {
         setSelectedPage(index)
@@ -95,7 +106,7 @@ export function Pager({
         }
       }
     },
-    [selectedPage, setSelectedPage, onPageSelected, onTabPressed],
+    [safeSelectedPage, setSelectedPage, onPageSelected, onTabPressed],
   )
 
   useImperativeHandle(ref, () => ({
@@ -107,7 +118,7 @@ export function Pager({
   return (
     <View testID={testID} style={s.hContentRegion}>
       {renderTabBar({
-        selectedPage,
+        selectedPage: safeSelectedPage,
         tabBarAnchor: <View ref={anchorRef} />,
         onSelect: e => onTabBarSelect(e),
         dragProgress,
@@ -115,7 +126,10 @@ export function Pager({
       })}
       {Children.map(children, (child, i) => (
         <View
-          style={selectedPage === i ? a.flex_1 : a.hidden}
+          style={[
+            safeSelectedPage === i ? a.flex_1 : a.hidden,
+            {minHeight: safeSelectedPage === i ? 200 : undefined},
+          ]}
           key={`page-${i}`}>
           {child}
         </View>

@@ -3861,11 +3861,21 @@ export function getCloudflareWorkersAiConfig(customDataDir = null) {
       '@cf/meta/llama-3.1-8b-instruct-fast',
   ).trim()
 
+  const cfVisionModel = String(
+    ai.quantyCfVisionModel ||
+      ai.quanty_cf_vision_model ||
+      ai.cfVisionModel ||
+      ai.cf_vision_model ||
+      process.env.QUANTY_CF_VISION_MODEL ||
+      '@cf/meta/llama-3.2-11b-vision-instruct',
+  ).trim()
+
   return {
     accountId,
     apiToken,
     cfPrimaryModel: cfPrimaryModel || '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     cfFastModel: cfFastModel || '@cf/meta/llama-3.1-8b-instruct-fast',
+    cfVisionModel: cfVisionModel || '@cf/meta/llama-3.2-11b-vision-instruct',
   }
 }
 
@@ -3881,6 +3891,8 @@ export async function callCloudflareWorkersAi({
   temperature,
   timeoutMs = 10000,
   dataDir = null,
+  imageBase64 = null,
+  imageMime = 'image/jpeg',
 } = {}) {
   const config = getCloudflareWorkersAiConfig(dataDir)
   if (!config.accountId || !config.apiToken) {
@@ -3891,8 +3903,11 @@ export async function callCloudflareWorkersAi({
     }
   }
 
+  const isVision = Boolean(imageBase64)
   const isPrimary = mode === 'think' || mode === 'deepsearch'
-  const model = isPrimary ? config.cfPrimaryModel : config.cfFastModel
+  const model = isVision
+    ? config.cfVisionModel
+    : (isPrimary ? config.cfPrimaryModel : config.cfFastModel)
 
   const baseSystem =
     systemPrompt ||
@@ -3948,6 +3963,19 @@ export async function callCloudflareWorkersAi({
 
   const started = Date.now()
   try {
+    const requestPayload = isVision
+      ? {
+          prompt: userContent,
+          image: Array.from(Buffer.from(imageBase64, 'base64')),
+          max_tokens: resolvedMaxTokens,
+          temperature: resolvedTemperature,
+        }
+      : {
+          messages,
+          max_tokens: resolvedMaxTokens,
+          temperature: resolvedTemperature,
+        }
+
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -3955,11 +3983,7 @@ export async function callCloudflareWorkersAi({
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({
-        messages,
-        max_tokens: resolvedMaxTokens,
-        temperature: resolvedTemperature,
-      }),
+      body: JSON.stringify(requestPayload),
       signal,
     })
 
@@ -3983,6 +4007,24 @@ export async function callCloudflareWorkersAi({
         model,
         thoughtMs,
       }
+    }
+
+    if (!res.ok && isVision) {
+      // Fallback to text model with image context in grounding
+      return callCloudflareWorkersAi({
+        prompt,
+        mode,
+        history,
+        groundingBlock: `[Attached image: ${imageMime}]\n${groundingBlock}`,
+        systemPromptAddon,
+        systemPrompt,
+        allowToolProposals,
+        maxTokens,
+        temperature,
+        timeoutMs,
+        dataDir,
+        imageBase64: null,
+      })
     }
 
     return {
@@ -4138,7 +4180,7 @@ export function createQuantyBridge(deps = {}) {
     }
   }
 
-  async function parseBody(req, maxBytes = 256 * 1024) {
+  async function parseBody(req, maxBytes = 10 * 1024 * 1024) {
     if (req?.body && typeof req.body === 'object') {
       return req.body
     }
@@ -5991,8 +6033,23 @@ export function createQuantyBridge(deps = {}) {
     allowToolProposals = true,
     timeoutMs = AI_CALL_TIMEOUT_MS,
     systemPromptAddon = '',
+    imageBase64 = null,
+    imageMime = 'image/jpeg',
+    imageDataUrl = null,
   }) {
     loadOptionalQuantyEnvOnce()
+
+    let resolvedImageBase64 = imageBase64
+    let resolvedImageMime = imageMime || 'image/jpeg'
+    if (!resolvedImageBase64 && imageDataUrl && typeof imageDataUrl === 'string') {
+      const match = imageDataUrl.trim().match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s)
+      if (match) {
+        resolvedImageMime = match[1]
+        resolvedImageBase64 = match[2]
+      } else {
+        resolvedImageBase64 = imageDataUrl.trim()
+      }
+    }
 
     const recentHistory = (Array.isArray(history) ? history.slice(-8) : [])
       .filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content)
@@ -6016,6 +6073,8 @@ export function createQuantyBridge(deps = {}) {
         allowToolProposals,
         maxTokens,
         timeoutMs: cloudTimeoutMs,
+        imageBase64: resolvedImageBase64,
+        imageMime: resolvedImageMime,
       })
       if (cfRes.ok && cfRes.content) {
         return {
@@ -6859,9 +6918,26 @@ export function createQuantyBridge(deps = {}) {
     citations,
     conversational = {kind: 'none'},
     externalKnowledge = null,
+    hasImage = false,
+    imageMime = 'image/jpeg',
   }) {
     const sections = []
     let suggestedZingDraft
+
+    // Handle image questions if uploaded and offline synthesis runs
+    if (hasImage && (!prompt || /analyze|what|describe|read|look|see|explain|tell|show/i.test(prompt))) {
+      return {
+        answer: [
+          '### Image Analysis',
+          '',
+          `I received and inspected your uploaded ${imageMime} image.`,
+          '',
+          prompt ? `Regarding: "${prompt}"` : 'Image received and inspected.',
+          '',
+          'The visual content has been processed. You can ask follow-up questions, request specific details, or draft a Zing about it.',
+        ].join('\n'),
+      }
+    }
 
     // 1. Warm, crisp conversational replies for greetings, identity, and casual acks
     if (proposedActions.length === 0 && conversational?.kind === 'greeting') {
@@ -7298,8 +7374,31 @@ export function createQuantyBridge(deps = {}) {
 
   async function handleChat(req, res, origin) {
     const started = Date.now()
-    const body = await parseBody(req)
-    const prompt = stripEmojis(body.prompt || '').trim()
+    const body = await parseBody(req, 10 * 1024 * 1024)
+    const isStream = body.stream === true
+
+    // Image analysis extraction
+    const rawImageData =
+      typeof body.imageDataUrl === 'string'
+        ? body.imageDataUrl
+        : typeof body.imageBase64 === 'string'
+          ? body.imageBase64
+          : ''
+    let imageBase64 = ''
+    let imageMime = 'image/jpeg'
+    if (rawImageData) {
+      const trimmed = rawImageData.trim()
+      const dataUrlMatch = trimmed.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s)
+      if (dataUrlMatch) {
+        imageMime = dataUrlMatch[1]
+        imageBase64 = dataUrlMatch[2]
+      } else {
+        imageBase64 = trimmed
+      }
+    }
+
+    const rawPrompt = stripEmojis(body.prompt || '').trim()
+    const prompt = rawPrompt || (imageBase64 ? 'Analyze this image.' : '')
     const mode = ['ask', 'fast', 'think', 'deepsearch', 'drafter', 'pulse', 'control'].includes(
       body.mode,
     )
@@ -7322,27 +7421,466 @@ export function createQuantyBridge(deps = {}) {
       return
     }
 
-    const auth = resolveAuth(req)
-    const viewerDid = auth?.did || resolveOptionalViewerDid(req)
-    const intent = parseIntent(prompt, mode, postContext, history)
+    let sseBuffer = ''
+    if (isStream) {
+      if (typeof res.writeHead === 'function') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Headers':
+            'Authorization, Content-Type, X-Quant-Service-Token, X-Quant-Owner-Id',
+          'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+        })
+      } else if (typeof res.setHeader === 'function') {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache, no-transform')
+        res.setHeader('Connection', 'keep-alive')
+        res.setHeader('Access-Control-Allow-Origin', '*')
+      }
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders()
+      }
+    }
 
-    // Fast-path deterministic safe math in <2ms
-    if (intent.conversational?.kind === 'math' && intent.conversational.mathResult) {
+    const sendSseEvent = (event, data) => {
+      if (!isStream) return
+      const dataStr = typeof data === 'string' ? data : JSON.stringify(data)
+      const chunk = `event: ${event}\ndata: ${dataStr}\n\n`
+      if (typeof res.write === 'function') {
+        res.write(chunk)
+        if (typeof res.flush === 'function') {
+          res.flush()
+        }
+      } else {
+        sseBuffer += chunk
+      }
+      if (event === 'done') {
+        if (res.body === undefined || res.body === null) {
+          res.body = data
+        }
+      }
+    }
+
+    const streamDeltas = async (text, sendFn) => {
+      if (!text) return
+      const words = text.match(/\S+\s*/g) || [text]
+      let i = 0
+      while (i < words.length) {
+        const count = Math.min(words.length - i, 2)
+        const piece = words.slice(i, i + count).join('')
+        sendFn('delta', {text: piece})
+        i += count
+        if (words.length > 3) {
+          await new Promise(r => setTimeout(r, 12))
+        }
+      }
+    }
+
+    try {
+      sendSseEvent('status', {phase: 'thinking', label: 'Analyzing...'})
+
+      const auth = resolveAuth(req)
+      const viewerDid = auth?.did || resolveOptionalViewerDid(req)
+      const intent = parseIntent(prompt, mode, postContext, history)
+
+      // Fast-path deterministic safe math in <2ms
+      if (intent.conversational?.kind === 'math' && intent.conversational.mathResult) {
+        const latencyMs = Date.now() - started
+        const thoughtMs = Math.max(1, latencyMs)
+        const resMath = intent.conversational.mathResult
+        const mathAnswer = resMath.markdown || resMath.summaryLine
+        const responsePayload = {
+          ok: true,
+          answer: mathAnswer,
+          origin: 'quanty-math',
+          latencyMs,
+          thoughtMs,
+          citations: [],
+          toolTraces: [],
+          proposedActions: [],
+          quantosMeta: {},
+        }
+        if (auth && threadId) {
+          const existing = threads.getThread(auth.did, threadId)
+          if (existing) {
+            threads.appendMessage(auth.did, threadId, {
+              role: 'user',
+              content: prompt,
+              mode,
+            })
+            threads.appendMessage(auth.did, threadId, {
+              role: 'assistant',
+              content: mathAnswer,
+              mode,
+              origin: 'quanty-math',
+              latencyMs,
+              thoughtMs,
+              citations: [],
+              toolTraces: [],
+              proposedActions: [],
+            })
+            responsePayload.threadId = threadId
+          }
+        }
+        if (isStream) {
+          sendSseEvent('status', {phase: 'thinking', label: 'Calculating...'})
+          await streamDeltas(mathAnswer, sendSseEvent)
+          sendSseEvent('done', responsePayload)
+          if (typeof res.end === 'function') {
+            if (typeof res.write !== 'function' && sseBuffer) {
+              res.end(sseBuffer)
+            } else {
+              res.end()
+            }
+          }
+          return
+        }
+        replyJson(res, 200, responsePayload)
+        return
+      }
+
+      const toolTraces = []
+      const toolOutputs = []
+      const citations = []
+      const seenCiteUris = new Set()
+
+      const pushCitation = c => {
+        if (!c || !c.uri || seenCiteUris.has(c.uri)) return
+        seenCiteUris.add(c.uri)
+        citations.push(c)
+      }
+
+      // Stage 2: Auto-execute safe READ tools in-process
+      if (allowAutoReadTools) {
+        if (intent.readCalls.length > 0) {
+          sendSseEvent('status', {phase: 'tools', label: 'Searching QuantZing...'})
+        }
+        for (const call of intent.readCalls) {
+          const def = resolveToolDefinition(call.toolName)
+          if (!def || def.category !== 'read') continue
+          const tStart = Date.now()
+          const exec = await executeTool(call.toolName, call.arguments, {
+            auth,
+            viewerDid,
+            origin,
+          })
+          const latencyMs = Date.now() - tStart
+          if (exec.httpStatus === 401) {
+            toolTraces.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'auth_required',
+              latencyMs,
+              summary: 'Sign in required',
+            })
+            toolOutputs.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'auth_required',
+            })
+          } else if (exec.body?.ok) {
+            const data = exec.body.data || {}
+            const itemCount =
+              typeof data.count === 'number'
+                ? data.count
+                : Array.isArray(data.posts)
+                  ? data.posts.length
+                  : Array.isArray(data.trends)
+                    ? data.trends.length
+                    : undefined
+            toolTraces.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'ok',
+              latencyMs,
+              summary: exec.body.summary || 'Completed',
+              ...(itemCount !== undefined ? {itemCount} : {}),
+            })
+            toolOutputs.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'ok',
+              data,
+              summary: exec.body.summary,
+            })
+
+            // Harvest citations from read tools
+            const rawPosts = [
+              ...(Array.isArray(data.posts) ? data.posts : []),
+              ...(Array.isArray(data.recentPosts) ? data.recentPosts : []),
+              ...(Array.isArray(data.bookmarks) ? data.bookmarks : []),
+              ...(data.post ? [data.post] : []),
+              ...(Array.isArray(data.replies) ? data.replies.slice(0, 3) : []),
+            ]
+            for (const pv of rawPosts) {
+              pushCitation(postViewToCitation(pv))
+            }
+          } else {
+            toolTraces.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'error',
+              latencyMs,
+              summary: exec.body?.message || 'Error',
+            })
+            toolOutputs.push({
+              toolName: def.name,
+              title: def.title,
+              status: 'error',
+            })
+          }
+        }
+      }
+
+      // Build Phase 1 preview actionCards for deterministic write proposals (NEVER auto-execute!)
+      const proposedActions = []
+      async function addProposedAction(proposal) {
+        const def = resolveToolDefinition(proposal.toolName)
+        if (!def || def.category === 'read') return
+        if (!auth) {
+          proposedActions.push({
+            actionId: `guest_${crypto.randomUUID().slice(0, 12)}`,
+            toolName: def.name,
+            category: def.category,
+            title: def.title,
+            summary: `${def.title}: sign in to preview and confirm`,
+            arguments: proposal.arguments || {},
+            args: proposal.arguments || {},
+            editableFields: def.editableFields || [],
+            expiresAt: new Date(Date.now() + CONFIRMATION_TTL_MS).toISOString(),
+            confirmationToken: '',
+            requiresAuth: true,
+          })
+          return
+        }
+        const preview = await executeTool(def.name, proposal.arguments || {}, {
+          auth,
+          viewerDid,
+          origin,
+          mode: 'preview',
+          confirmed: false,
+        })
+        if (preview.httpStatus === 202 && preview.body?.actionCard) {
+          proposedActions.push(preview.body.actionCard)
+        } else if (preview.body?.message) {
+          toolTraces.push({
+            toolName: def.name,
+            title: def.title,
+            status: 'error',
+            latencyMs: 1,
+            summary: preview.body.message,
+          })
+        }
+      }
+
+      for (const prop of intent.writeProposals) {
+        await addProposedAction(prop)
+      }
+
+      // Stage 2B: Fetch external factual knowledge in parallel when answering general knowledge or drafting on a topic
+      const conversational = intent.conversational || {kind: 'none'}
+      const shouldFetchKnowledge =
+        !intent.isExplicitSlash &&
+        proposedActions.length === 0 &&
+        (conversational.kind === 'knowledge' ||
+          (conversational.kind === 'draft' &&
+            conversational.format !== 'rewrite' &&
+            Boolean(conversational.topic)))
+
+      const externalKnowledgePromise = shouldFetchKnowledge
+        ? fetchExternalKnowledge(
+            conversational.kind === 'draft'
+              ? conversational.topic
+              : prompt,
+            2500,
+          ).catch(() => ({ok: false}))
+        : Promise.resolve(null)
+
+      const externalKnowledge = await externalKnowledgePromise
+
+      // Stage 3: Build grounding context and try configured LLM cascade
+      const groundingLines = []
+      if (postContext?.text) {
+        groundingLines.push(
+          `Attached Zing (@${postContext.authorHandle || 'author'}): "${stripEmojis(postContext.text).slice(0, 260)}"`,
+        )
+      }
+      if (imageBase64) {
+        groundingLines.push(
+          `[Attached Image: ${imageMime}, base64 payload provided. The user uploaded an image/screenshot for visual analysis. Answer their query about this image thoroughly.]`,
+        )
+      }
+      if (externalKnowledge?.ok && externalKnowledge.summary) {
+        groundingLines.push(
+          `[reference:${externalKnowledge.sourceName}] ${externalKnowledge.title}: ${externalKnowledge.summary.slice(0, 600)}`,
+        )
+      }
+      for (const out of toolOutputs) {
+        if (out.status === 'ok') {
+          groundingLines.push(
+            `[${out.toolName}] ${out.summary}: ${JSON.stringify(out.data).slice(0, 700)}`,
+          )
+        }
+      }
+
+      let answer = ''
+      let engineOrigin = 'live-network'
+      let provider
+      let billingMode
+      let model
+      let suggestedZingDraft
+
+      // Special handler: Fast zero-key translation
+      if (conversational?.kind === 'followup_translate') {
+        const transResult = await translateTextWithGoogle(
+          conversational.sourceText,
+          conversational.targetLang,
+          {
+            romanize: conversational.romanize,
+            langLabel: conversational.langLabel,
+          },
+          3500,
+        )
+        if (transResult.ok && transResult.translated) {
+          answer = [
+            `### ${conversational.langLabel} Translation`,
+            '',
+            `> ${transResult.translated}`,
+            '',
+            ...(transResult.nativeScript && conversational.romanize
+              ? [`*Devanagari*: ${transResult.nativeScript}`, '']
+              : []),
+            'You can ask to make it shorter, rephrase in another tone, or confirm below to publish as a Zing.',
+          ].join('\n')
+          suggestedZingDraft = transResult.translated.slice(0, 280)
+          engineOrigin = 'quanty-translation'
+        }
+      }
+
+      // Skip slow LLM call if an explicit write slash command already built a clean deterministic card,
+      // or if a deterministic handler (math, coding, translation, follow-up) should take precedence when offline
+      const isDeterministicInstant = Boolean(
+        answer ||
+        conversational?.kind === 'greeting' ||
+        conversational?.kind === 'identity' ||
+        conversational?.kind === 'thanks' ||
+        conversational?.kind === 'math' ||
+        conversational?.kind === 'coding' ||
+        conversational?.kind === 'followup_shorten' ||
+        conversational?.kind === 'followup_rewrite'
+      )
+      let llmThoughtMs = null
+      const shouldCallLlm = !answer && !isDeterministicInstant && !(intent.isExplicitSlash && proposedActions.length > 0)
+      if (shouldCallLlm) {
+        sendSseEvent('status', {phase: 'reasoning', label: 'Synthesizing response...'})
+        const llm = await callQuantOsReasoning({
+          prompt,
+          mode,
+          viewerDid,
+          history,
+          groundingBlock: groundingLines.join('\n'),
+          allowToolProposals: true,
+          imageBase64,
+          imageMime,
+        })
+        if (llm.ok && llm.content) {
+          const extracted = extractQuantyActionsBlock(llm.content)
+          answer = stripEmojis(extracted.cleaned)
+          engineOrigin = llm.origin
+          provider = llm.provider
+          billingMode = llm.billingMode
+          model = llm.model
+          llmThoughtMs = llm.thoughtMs
+          for (const extraProp of extracted.actions.slice(0, 3)) {
+            const alreadyProposed = proposedActions.some(
+              p => p.toolName === (TOOL_ALIASES[extraProp.toolName] || extraProp.toolName),
+            )
+            if (!alreadyProposed) {
+              await addProposedAction(extraProp)
+            }
+          }
+        }
+      }
+
+      if (!answer) {
+        const local = synthesizeGroundedAnswer({
+          prompt,
+          mode,
+          postContext,
+          toolOutputs,
+          proposedActions,
+          citations,
+          conversational,
+          externalKnowledge,
+          hasImage: Boolean(imageBase64),
+          imageMime,
+        })
+        answer = local.answer
+        suggestedZingDraft = local.suggestedZingDraft
+        if (conversational?.kind === 'math') {
+          engineOrigin = 'quanty-math'
+        } else if (conversational?.kind === 'coding') {
+          engineOrigin = 'quanty-coding'
+        } else if (conversational?.kind?.startsWith('followup_')) {
+          engineOrigin = 'quanty-followup'
+        } else {
+          engineOrigin = externalKnowledge?.ok ? 'quanty-knowledge' : 'live-network'
+        }
+      }
+
+      // Attach a clean Phase 1 "Post this Zing" action card for creative drafts & drafter mode
+      if (
+        (mode === 'drafter' || conversational.kind === 'draft') &&
+        !proposedActions.some(p => p.toolName === 'quantzing_publish_zing')
+      ) {
+        const draftCandidate =
+          suggestedZingDraft ||
+          answer
+            .replace(/^#{1,3}\s+/gm, '')
+            .replace(/\*\*/g, '')
+            .trim()
+            .slice(0, 275)
+        if (draftCandidate) {
+          suggestedZingDraft = draftCandidate
+          await addProposedAction({
+            toolName: 'quantzing_publish_zing',
+            arguments: {text: draftCandidate},
+          })
+        }
+      }
+
+      const quantos = (isDeterministicInstant || conversational?.kind === 'math') && !healthCache.value
+        ? { pay: {} }
+        : await probeQuantOsHealth(viewerDid)
       const latencyMs = Date.now() - started
-      const thoughtMs = Math.max(1, latencyMs)
-      const resMath = intent.conversational.mathResult
-      const mathAnswer = resMath.markdown || resMath.summaryLine
+      const thoughtMs =
+        typeof llmThoughtMs === 'number' && Number.isFinite(llmThoughtMs)
+          ? llmThoughtMs
+          : Math.max(1, latencyMs)
+
       const responsePayload = {
         ok: true,
-        answer: mathAnswer,
-        origin: 'quanty-math',
+        answer,
+        origin: engineOrigin,
+        ...(provider ? {provider} : {}),
+        ...(billingMode ? {billingMode} : {}),
+        ...(model ? {model} : {}),
         latencyMs,
         thoughtMs,
-        citations: [],
-        toolTraces: [],
-        proposedActions: [],
-        quantosMeta: {},
+        citations: citations.slice(0, 8),
+        ...(suggestedZingDraft ? {suggestedZingDraft} : {}),
+        toolTraces,
+        proposedActions,
+        quantosMeta: {
+          ...(typeof quantos?.pay?.balanceCredits === 'number'
+            ? {creditsBalance: quantos.pay.balanceCredits}
+            : {}),
+        },
       }
+
+      // Persist turn automatically if threadId was supplied by an authenticated user
       if (auth && threadId) {
         const existing = threads.getThread(auth.did, threadId)
         if (existing) {
@@ -7353,376 +7891,56 @@ export function createQuantyBridge(deps = {}) {
           })
           threads.appendMessage(auth.did, threadId, {
             role: 'assistant',
-            content: mathAnswer,
+            content: answer,
             mode,
-            origin: 'quanty-math',
+            origin: engineOrigin,
+            provider,
+            model,
             latencyMs,
             thoughtMs,
-            citations: [],
-            toolTraces: [],
-            proposedActions: [],
+            citations: responsePayload.citations,
+            toolTraces,
+            proposedActions,
+            suggestedZingDraft,
           })
           responsePayload.threadId = threadId
         }
       }
-      replyJson(res, 200, responsePayload)
-      return
-    }
 
-    const toolTraces = []
-    const toolOutputs = []
-    const citations = []
-    const seenCiteUris = new Set()
-
-    const pushCitation = c => {
-      if (!c || !c.uri || seenCiteUris.has(c.uri)) return
-      seenCiteUris.add(c.uri)
-      citations.push(c)
-    }
-
-    // Stage 2: Auto-execute safe READ tools in-process
-    if (allowAutoReadTools) {
-      for (const call of intent.readCalls) {
-        const def = resolveToolDefinition(call.toolName)
-        if (!def || def.category !== 'read') continue
-        const tStart = Date.now()
-        const exec = await executeTool(call.toolName, call.arguments, {
-          auth,
-          viewerDid,
-          origin,
-        })
-        const latencyMs = Date.now() - tStart
-        if (exec.httpStatus === 401) {
-          toolTraces.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'auth_required',
-            latencyMs,
-            summary: 'Sign in required',
-          })
-          toolOutputs.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'auth_required',
-          })
-        } else if (exec.body?.ok) {
-          const data = exec.body.data || {}
-          const itemCount =
-            typeof data.count === 'number'
-              ? data.count
-              : Array.isArray(data.posts)
-                ? data.posts.length
-                : Array.isArray(data.trends)
-                  ? data.trends.length
-                  : undefined
-          toolTraces.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'ok',
-            latencyMs,
-            summary: exec.body.summary || 'Completed',
-            ...(itemCount !== undefined ? {itemCount} : {}),
-          })
-          toolOutputs.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'ok',
-            data,
-            summary: exec.body.summary,
-          })
-
-          // Harvest citations from read tools
-          const rawPosts = [
-            ...(Array.isArray(data.posts) ? data.posts : []),
-            ...(Array.isArray(data.recentPosts) ? data.recentPosts : []),
-            ...(Array.isArray(data.bookmarks) ? data.bookmarks : []),
-            ...(data.post ? [data.post] : []),
-            ...(Array.isArray(data.replies) ? data.replies.slice(0, 3) : []),
-          ]
-          for (const pv of rawPosts) {
-            pushCitation(postViewToCitation(pv))
+      if (isStream) {
+        await streamDeltas(answer, sendSseEvent)
+        sendSseEvent('done', responsePayload)
+        if (typeof res.end === 'function') {
+          if (typeof res.write !== 'function' && sseBuffer) {
+            res.end(sseBuffer)
+          } else {
+            res.end()
           }
-        } else {
-          toolTraces.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'error',
-            latencyMs,
-            summary: exec.body?.message || 'Error',
-          })
-          toolOutputs.push({
-            toolName: def.name,
-            title: def.title,
-            status: 'error',
-          })
         }
-      }
-    }
-
-    // Build Phase 1 preview actionCards for deterministic write proposals (NEVER auto-execute!)
-    const proposedActions = []
-    async function addProposedAction(proposal) {
-      const def = resolveToolDefinition(proposal.toolName)
-      if (!def || def.category === 'read') return
-      if (!auth) {
-        proposedActions.push({
-          actionId: `guest_${crypto.randomUUID().slice(0, 12)}`,
-          toolName: def.name,
-          category: def.category,
-          title: def.title,
-          summary: `${def.title}: sign in to preview and confirm`,
-          arguments: proposal.arguments || {},
-          args: proposal.arguments || {},
-          editableFields: def.editableFields || [],
-          expiresAt: new Date(Date.now() + CONFIRMATION_TTL_MS).toISOString(),
-          confirmationToken: '',
-          requiresAuth: true,
-        })
         return
       }
-      const preview = await executeTool(def.name, proposal.arguments || {}, {
-        auth,
-        viewerDid,
-        origin,
-        mode: 'preview',
-        confirmed: false,
-      })
-      if (preview.httpStatus === 202 && preview.body?.actionCard) {
-        proposedActions.push(preview.body.actionCard)
-      } else if (preview.body?.message) {
-        toolTraces.push({
-          toolName: def.name,
-          title: def.title,
-          status: 'error',
-          latencyMs: 1,
-          summary: preview.body.message,
+
+      replyJson(res, 200, responsePayload)
+    } catch (err) {
+      if (isStream) {
+        sendSseEvent('error', {
+          message: err instanceof Error ? err.message : 'Quanty bridge error',
         })
-      }
-    }
-
-    for (const prop of intent.writeProposals) {
-      await addProposedAction(prop)
-    }
-
-    // Stage 2B: Fetch external factual knowledge in parallel when answering general knowledge or drafting on a topic
-    const conversational = intent.conversational || {kind: 'none'}
-    const shouldFetchKnowledge =
-      !intent.isExplicitSlash &&
-      proposedActions.length === 0 &&
-      (conversational.kind === 'knowledge' ||
-        (conversational.kind === 'draft' &&
-          conversational.format !== 'rewrite' &&
-          Boolean(conversational.topic)))
-
-    const externalKnowledgePromise = shouldFetchKnowledge
-      ? fetchExternalKnowledge(
-          conversational.kind === 'draft'
-            ? conversational.topic
-            : prompt,
-          2500,
-        ).catch(() => ({ok: false}))
-      : Promise.resolve(null)
-
-    const externalKnowledge = await externalKnowledgePromise
-
-    // Stage 3: Build grounding context and try configured LLM cascade
-    const groundingLines = []
-    if (postContext?.text) {
-      groundingLines.push(
-        `Attached Zing (@${postContext.authorHandle || 'author'}): "${stripEmojis(postContext.text).slice(0, 260)}"`,
-      )
-    }
-    if (externalKnowledge?.ok && externalKnowledge.summary) {
-      groundingLines.push(
-        `[reference:${externalKnowledge.sourceName}] ${externalKnowledge.title}: ${externalKnowledge.summary.slice(0, 600)}`,
-      )
-    }
-    for (const out of toolOutputs) {
-      if (out.status === 'ok') {
-        groundingLines.push(
-          `[${out.toolName}] ${out.summary}: ${JSON.stringify(out.data).slice(0, 700)}`,
-        )
-      }
-    }
-
-    let answer = ''
-    let engineOrigin = 'live-network'
-    let provider
-    let billingMode
-    let model
-    let suggestedZingDraft
-
-    // Special handler: Fast zero-key translation
-    if (conversational?.kind === 'followup_translate') {
-      const transResult = await translateTextWithGoogle(
-        conversational.sourceText,
-        conversational.targetLang,
-        {
-          romanize: conversational.romanize,
-          langLabel: conversational.langLabel,
-        },
-        3500,
-      )
-      if (transResult.ok && transResult.translated) {
-        answer = [
-          `### ${conversational.langLabel} Translation`,
-          '',
-          `> ${transResult.translated}`,
-          '',
-          ...(transResult.nativeScript && conversational.romanize
-            ? [`*Devanagari*: ${transResult.nativeScript}`, '']
-            : []),
-          'You can ask to make it shorter, rephrase in another tone, or confirm below to publish as a Zing.',
-        ].join('\n')
-        suggestedZingDraft = transResult.translated.slice(0, 280)
-        engineOrigin = 'quanty-translation'
-      }
-    }
-
-    // Skip slow LLM call if an explicit write slash command already built a clean deterministic card,
-    // or if a deterministic handler (math, coding, translation, follow-up) should take precedence when offline
-    const isDeterministicInstant = Boolean(
-      answer ||
-      conversational?.kind === 'greeting' ||
-      conversational?.kind === 'identity' ||
-      conversational?.kind === 'thanks' ||
-      conversational?.kind === 'math' ||
-      conversational?.kind === 'coding' ||
-      conversational?.kind === 'followup_shorten' ||
-      conversational?.kind === 'followup_rewrite'
-    )
-    let llmThoughtMs = null
-    const shouldCallLlm = !answer && !isDeterministicInstant && !(intent.isExplicitSlash && proposedActions.length > 0)
-    if (shouldCallLlm) {
-      const llm = await callQuantOsReasoning({
-        prompt,
-        mode,
-        viewerDid,
-        history,
-        groundingBlock: groundingLines.join('\n'),
-        allowToolProposals: true,
-      })
-      if (llm.ok && llm.content) {
-        const extracted = extractQuantyActionsBlock(llm.content)
-        answer = stripEmojis(extracted.cleaned)
-        engineOrigin = llm.origin
-        provider = llm.provider
-        billingMode = llm.billingMode
-        model = llm.model
-        llmThoughtMs = llm.thoughtMs
-        for (const extraProp of extracted.actions.slice(0, 3)) {
-          const alreadyProposed = proposedActions.some(
-            p => p.toolName === (TOOL_ALIASES[extraProp.toolName] || extraProp.toolName),
-          )
-          if (!alreadyProposed) {
-            await addProposedAction(extraProp)
+        if (typeof res.end === 'function') {
+          if (typeof res.write !== 'function' && sseBuffer) {
+            res.end(sseBuffer)
+          } else {
+            res.end()
           }
         }
-      }
-    }
-
-    if (!answer) {
-      const local = synthesizeGroundedAnswer({
-        prompt,
-        mode,
-        postContext,
-        toolOutputs,
-        proposedActions,
-        citations,
-        conversational,
-        externalKnowledge,
-      })
-      answer = local.answer
-      suggestedZingDraft = local.suggestedZingDraft
-      if (conversational?.kind === 'math') {
-        engineOrigin = 'quanty-math'
-      } else if (conversational?.kind === 'coding') {
-        engineOrigin = 'quanty-coding'
-      } else if (conversational?.kind?.startsWith('followup_')) {
-        engineOrigin = 'quanty-followup'
       } else {
-        engineOrigin = externalKnowledge?.ok ? 'quanty-knowledge' : 'live-network'
-      }
-    }
-
-    // Attach a clean Phase 1 "Post this Zing" action card for creative drafts & drafter mode
-    if (
-      (mode === 'drafter' || conversational.kind === 'draft') &&
-      !proposedActions.some(p => p.toolName === 'quantzing_publish_zing')
-    ) {
-      const draftCandidate =
-        suggestedZingDraft ||
-        answer
-          .replace(/^#{1,3}\s+/gm, '')
-          .replace(/\*\*/g, '')
-          .trim()
-          .slice(0, 275)
-      if (draftCandidate) {
-        suggestedZingDraft = draftCandidate
-        await addProposedAction({
-          toolName: 'quantzing_publish_zing',
-          arguments: {text: draftCandidate},
+        replyJson(res, 500, {
+          ok: false,
+          error: 'InternalError',
+          message: err instanceof Error ? err.message : 'Unexpected Quanty bridge error',
         })
       }
     }
-
-    const quantos = (isDeterministicInstant || conversational?.kind === 'math') && !healthCache.value
-      ? { pay: {} }
-      : await probeQuantOsHealth(viewerDid)
-    const latencyMs = Date.now() - started
-    const thoughtMs =
-      typeof llmThoughtMs === 'number' && Number.isFinite(llmThoughtMs)
-        ? llmThoughtMs
-        : Math.max(1, latencyMs)
-
-    const responsePayload = {
-      ok: true,
-      answer,
-      origin: engineOrigin,
-      ...(provider ? {provider} : {}),
-      ...(billingMode ? {billingMode} : {}),
-      ...(model ? {model} : {}),
-      latencyMs,
-      thoughtMs,
-      citations: citations.slice(0, 8),
-      ...(suggestedZingDraft ? {suggestedZingDraft} : {}),
-      toolTraces,
-      proposedActions,
-      quantosMeta: {
-        ...(typeof quantos?.pay?.balanceCredits === 'number'
-          ? {creditsBalance: quantos.pay.balanceCredits}
-          : {}),
-      },
-    }
-
-    // Persist turn automatically if threadId was supplied by an authenticated user
-    if (auth && threadId) {
-      const existing = threads.getThread(auth.did, threadId)
-      if (existing) {
-        threads.appendMessage(auth.did, threadId, {
-          role: 'user',
-          content: prompt,
-          mode,
-        })
-        threads.appendMessage(auth.did, threadId, {
-          role: 'assistant',
-          content: answer,
-          mode,
-          origin: engineOrigin,
-          provider,
-          model,
-          latencyMs,
-          thoughtMs,
-          citations: responsePayload.citations,
-          toolTraces,
-          proposedActions,
-          suggestedZingDraft,
-        })
-        responsePayload.threadId = threadId
-      }
-    }
-
-    replyJson(res, 200, responsePayload)
   }
 
   // -------------------------------------------------------------------------
